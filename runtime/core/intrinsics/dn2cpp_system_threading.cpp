@@ -137,9 +137,9 @@ static inline void dn2cpp_atomic_store_u8(uint64_t* p, uint64_t v) { __atomic_st
 Dn2CppObject* dn2cpp_interlocked_cmpxchg_ref(Dn2CppObject** loc, Dn2CppObject* value, Dn2CppObject* comparand)
 {
     // the value found in *loc (== comparand on success)
+    dn2cpp_gc_write_barrier_if_heap(loc);
     auto* original = static_cast<Dn2CppObject*>(
         dn2cpp_atomic_cmpxchg_ptr(reinterpret_cast<void**>(loc), comparand, value));
-    dn2cpp_gc_write_barrier_if_heap(loc);
     return original;
 }
 
@@ -169,9 +169,9 @@ int64_t dn2cpp_interlocked_cmpxchg_i8(int64_t* loc, int64_t value, int64_t compa
 
 Dn2CppObject* dn2cpp_interlocked_exchange_ref(Dn2CppObject** loc, Dn2CppObject* value)
 {
+    dn2cpp_gc_write_barrier_if_heap(loc);
     auto* original = static_cast<Dn2CppObject*>(
         dn2cpp_atomic_exchange_ptr(reinterpret_cast<void**>(loc), value));
-    dn2cpp_gc_write_barrier_if_heap(loc);
     return original;
 }
 

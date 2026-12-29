@@ -336,11 +336,12 @@ internal sealed partial class MethodCompiler
         sb.AppendLine("__asuspend:;");
         sb.AppendLine($"    if (__af == nullptr) __af = ({frame}*)dn2cpp_alloc(sizeof({frame}));");
         sb.AppendLine("    __af->__state = __astate;");
-        sb.AppendLine("    __af->__task = dn2cpp_asyncbuilder_task(&__ab);");
+        sb.AppendLine("    Dn2CppTask* __atask = dn2cpp_asyncbuilder_task(&__ab);");
+        sb.AppendLine("    dn2cpp_gc_write_barrier((void*)__af);");
+        sb.AppendLine("    __af->__task = __atask;");
         sb.AppendLine("    __af->__awaited = __aw;");
         foreach (var (_, name) in saved)
             sb.AppendLine($"    __af->{name} = {name};");
-        sb.AppendLine("    dn2cpp_gc_write_barrier((void*)__af);");
         // The resumption may run on another thread as soon as it is registered, so the
         // value returned to the caller is settled first and nothing but it is read after.
         sb.AppendLine($"    if (__ainit) __aret = {body.Exposed};");

@@ -17,7 +17,7 @@
 // bignum (`DecBig`). Every operator rounds half to even to fit 96 bits /
 // 28-place scale, and an inexact quotient drops its trailing zeros.
 
-#if !(defined(_MSC_VER) && !defined(__clang__))
+#if defined(__SIZEOF_INT128__)
 typedef unsigned __int128 dec_u128;
 #else
 // Real MSVC (cl.exe) has no 128-bit integer type, not even as an extension

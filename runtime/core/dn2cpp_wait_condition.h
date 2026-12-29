@@ -1,7 +1,13 @@
 #pragma once
 
 #include <chrono>
+#ifdef __vita__
+#include "core/cond_var.h"
+using Dn2CppBaseCondVar = radical::platform::CondVar;
+#else
 #include <condition_variable>
+using Dn2CppBaseCondVar = std::condition_variable;
+#endif
 #include <cstdint>
 #include <mutex>
 
@@ -41,13 +47,13 @@ struct Dn2CppExternalWait
 
 // An indefinite managed wait parks the entry thread. The signaler restores it
 // as a possible task settler before it can block on work the entry will do.
-class Dn2CppWaitCondition : public std::condition_variable
+class Dn2CppWaitCondition : public Dn2CppBaseCondVar
 {
 public:
     void wait(std::unique_lock<std::mutex>& lock)
     {
         if (!dn2cpp_on_entry_thread())
-            return std::condition_variable::wait(lock);
+            return Dn2CppBaseCondVar::wait(lock);
         dn2cpp_entry_wait(this, lock);
         dn2cpp_entry_resume();
     }
@@ -61,25 +67,25 @@ public:
         wait_task(lock, ready);
     }
 
-    using std::condition_variable::wait_for;
+    using Dn2CppBaseCondVar::wait_for;
 
     template<class Predicate>
     bool wait_for(std::unique_lock<std::mutex>& lock, std::chrono::milliseconds duration, Predicate ready)
     {
         if (duration <= duration.zero())
-            return std::condition_variable::wait_for(lock, duration, ready);
+            return Dn2CppBaseCondVar::wait_for(lock, duration, ready);
         if (ready())
             return true;
         auto deadline = std::chrono::steady_clock::now() + duration;
         Dn2CppExternalWait blocked(duration.count());
-        return std::condition_variable::wait_until(lock, deadline, ready);
+        return Dn2CppBaseCondVar::wait_until(lock, deadline, ready);
     }
 
     template<class Predicate>
     void wait_task(std::unique_lock<std::mutex>& lock, Predicate ready)
     {
         if (!dn2cpp_on_entry_thread())
-            return std::condition_variable::wait(lock, ready);
+            return Dn2CppBaseCondVar::wait(lock, ready);
         if (!ready())
         {
             do {
@@ -92,18 +98,18 @@ public:
     void notify_one()
     {
         dn2cpp_entry_notify(this, true);
-        std::condition_variable::notify_one();
+        Dn2CppBaseCondVar::notify_one();
     }
 
     void notify_all()
     {
         dn2cpp_entry_notify(this, true);
-        std::condition_variable::notify_all();
+        Dn2CppBaseCondVar::notify_all();
     }
 
     void recheck()
     {
         dn2cpp_entry_notify(this, false);
-        std::condition_variable::notify_all();
+        Dn2CppBaseCondVar::notify_all();
     }
 };

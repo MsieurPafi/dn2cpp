@@ -15,16 +15,20 @@ internal sealed partial class MethodCompiler
 
         var use = insns[index + 1];
         var length = 1;
+        static bool IsEqualityBranch(ILOpCode op) =>
+            op is ILOpCode.Beq or ILOpCode.Beq_s or ILOpCode.Bne_un or ILOpCode.Bne_un_s;
+        bool nullBelow = (use.OpCode == ILOpCode.Ceq || IsEqualityBranch(use.OpCode))
+            && _stack.Count >= 2 && _stack[^2].KnownNull;
         if (use.OpCode == ILOpCode.Ldnull)
         {
             if (index + 2 >= insns.Count || !CanConsumeBoxInstruction(insns[index + 2]))
                 return false;
             use = insns[index + 2];
-            if (use.OpCode is not (ILOpCode.Ceq or ILOpCode.Cgt_un))
+            if (use.OpCode is not (ILOpCode.Ceq or ILOpCode.Cgt_un) && !IsEqualityBranch(use.OpCode))
                 return false;
             length = 2;
         }
-        else if (use.OpCode is not (ILOpCode.Pop or ILOpCode.Brtrue or ILOpCode.Brtrue_s
+        else if (!nullBelow && use.OpCode is not (ILOpCode.Pop or ILOpCode.Brtrue or ILOpCode.Brtrue_s
             or ILOpCode.Brfalse or ILOpCode.Brfalse_s))
             return false;
 
@@ -61,6 +65,8 @@ internal sealed partial class MethodCompiler
 
         var cppType = CppTypes.Of(boxed);
         string operand = Cast(Pop(), cppType);
+        if (nullBelow)
+            Pop();
         string? hasValue = null;
         if (nullable is { HasValueField: var field } && use.OpCode != ILOpCode.Pop)
         {
@@ -84,11 +90,16 @@ internal sealed partial class MethodCompiler
                 else
                     Push(StackKind.I4, "int32_t", $"({hasValue} {(nonNull ? "!=" : "==")} 0) ? 1 : 0");
                 break;
+            case ILOpCode.Beq:
+            case ILOpCode.Beq_s:
+            case ILOpCode.Bne_un:
+            case ILOpCode.Bne_un_s:
             case ILOpCode.Brtrue:
             case ILOpCode.Brtrue_s:
             case ILOpCode.Brfalse:
             case ILOpCode.Brfalse_s:
-                bool whenNonNull = use.OpCode is ILOpCode.Brtrue or ILOpCode.Brtrue_s;
+                bool whenNonNull = use.OpCode is ILOpCode.Brtrue or ILOpCode.Brtrue_s
+                    or ILOpCode.Bne_un or ILOpCode.Bne_un_s;
                 if (hasValue is not null)
                     BranchTo((int)use.Operand, emitGoto: true, $"{hasValue} {(whenNonNull ? "!=" : "==")} 0");
                 else if (whenNonNull)

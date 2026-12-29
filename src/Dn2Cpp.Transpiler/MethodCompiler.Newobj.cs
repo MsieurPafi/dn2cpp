@@ -494,8 +494,10 @@ internal sealed partial class MethodCompiler
                 Emit($"dn2cpp_pinvoke_sb_from_buffer({sb}, {buf}, {(uni ? 1 : 0)});");
             foreach (var (slot, tmp, inbuf, enc) in byrefStrWritebacks)
             {
-                Emit($"dn2cpp_store_release({slot}, dn2cpp_pinvoke_byref_str_result({tmp}, {inbuf}, {enc}));");
+                string strT = NewTemp("Dn2CppString*");
+                Emit($"{strT} = dn2cpp_pinvoke_byref_str_result({tmp}, {inbuf}, {enc});");
                 Emit($"dn2cpp_gc_write_barrier_if_heap((void*)({slot}));");
+                Emit($"dn2cpp_store_release({slot}, {strT});");
             }
             foreach (var (arr, buf) in charArrWritebacks)
                 Emit($"dn2cpp_pinvoke_chararr_from_ansi({arr}, {buf});");
@@ -654,6 +656,7 @@ internal sealed partial class MethodCompiler
             string receiverType = CoreIntrinsics.IsScalarNumericLeaf(callee)
                 || callee.DeclaringClass.FullName == "System.Text.StringBuilder"
                 || CoreIntrinsics.IsConsumingEnumerable(callee.DeclaringClass, callee.Name)
+                || CoreIntrinsics.SpecialTypeCppName(callee.DeclaringClass.FullName) is not null
                 || CoreIntrinsics.IsTaskFactoryApmBody(callee)
                 || CoreIntrinsics.IsTaskSchedulerOperation(callee) || CoreIntrinsics.IsTaskLifecycle(callee)
                 || CoreIntrinsics.IsDateTimeCultureManagedBody(callee)
@@ -839,6 +842,7 @@ internal sealed partial class MethodCompiler
         // The raw ctor token, for rgctx slot keying (verified before use).
         _callSiteToken = insn.Token;
         var handle = SRME.EntityHandle(insn.Token);
+        if (_monoFloat) NarrowFloatArguments(handle);
         TaintCanonicalVectorOperation(handle, includeFixed: false);
         var promiseCtor = handle.Kind == HandleKind.MemberReference
             ? _c.TryResolveTaskLifecycleReference(_module, (MemberReferenceHandle)handle, _method.Context)
@@ -2095,6 +2099,8 @@ internal sealed partial class MethodCompiler
                     $"{_method.DeclaringClass.FullName}.{_method.Name}: a delegate target without a preserved method identity is not supported");
             string dg = NewTemp(cls.CppStructName + "*");
             Emit($"{dg} = ({cls.CppStructName}*)dn2cpp_alloc(sizeof({cls.CppStructName}));");
+            // Dirtied before its fields are written (dn2cpp_gc_write_barrier).
+            Emit($"dn2cpp_gc_write_barrier((void*)({dg}));");
             Emit($"((Dn2CppObject*){dg})->type = &{cls.CppTypeInfoName};");
             Emit($"{dg}->f_target = {Cast(target, "Dn2CppObject*")};");
             Emit($"{dg}->f_method = {Cast(fnPtr, "void*")};");
@@ -2255,7 +2261,6 @@ internal sealed partial class MethodCompiler
                     : "&" + _c.NoteDelegateIdentity(delegateMethod, fnPtr.DelegateVirtual);
                 Emit($"{dg}->f_identity = {identity};");
             }
-            Emit($"dn2cpp_gc_write_barrier((void*)({dg}));");
             _stack.Add(new StackEntry(dg, StackKind.Ref, cls.CppStructName + "*"));
             return;
         }
@@ -2325,7 +2330,8 @@ internal sealed partial class MethodCompiler
               + RgctxSlotAccess(RgctxSlotKind.ClassAlloc, _callSiteToken, "newobj", cls.FullName)
             : "&" + cls.CppTypeInfoName;
         string obj = NewTemp(cls.CppStructName + "*");
-        Emit($"{obj} = ({cls.CppStructName}*)dn2cpp_alloc(sizeof({cls.CppStructName}));");
+        string allocFn = IsPointerFreeReferenceInstance(cls) ? "dn2cpp_alloc_atomic_zero" : "dn2cpp_alloc";
+        Emit($"{obj} = ({cls.CppStructName}*){allocFn}(sizeof({cls.CppStructName}));");
         Emit($"((Dn2CppObject*){obj})->type = {allocTi};");
         // Register with Boehm's finalizer queue only for a type whose effective
         // Finalize is actually reached — a program with no finalizable type never
@@ -2425,6 +2431,38 @@ internal sealed partial class MethodCompiler
             default:
                 return false;
         }
+    }
+
+    // Whether an instance of `cls` (allocated by `newobj`) provably holds zero
+    // GC-traced references across its entire inheritance chain and nested struct
+    // fields, and has no runtime-owned hidden base or finalizer. Such instances
+    // can safely use pointer-free (atomic) zero-initialized GC blocks.
+    private bool IsPointerFreeReferenceInstance(ClassInfo cls)
+    {
+        if (cls.IsValueType || cls.IsEnum || cls.IsInterface || cls.IsDelegate)
+            return false;
+        if (Compilation.ContainsCanonPlaceholder(cls) || Compilation.ContainsCanonAny(TypeDesc.MakeClass(cls)))
+            return false;
+        if (Compilation.EffectiveFinalize(cls) is { } fin && _c.Reachable.Contains(fin))
+            return false;
+        for (var c = cls; c is not null; c = c.BaseClass)
+        {
+            if (c.FullName == "System.Object")
+                return true;
+            if (!c.ShapeReady || c.IntrinsicCppName is not null || c.IsDelegate
+                || CoreIntrinsics.IsIntrinsicType(c.FullName)
+                || Compilation.InheritsFromException(c)
+                || c.FullName is "System.Threading.Tasks.TaskScheduler"
+                    or "System.Threading.WaitHandle"
+                    or "System.Threading.Tasks.Task")
+                return false;
+            foreach (var f in c.Fields)
+                if (!f.IsStatic && !f.IsLiteral && f.Type.ContainsGcReferences())
+                    return false;
+            if (c.BaseClass is null)
+                return false;
+        }
+        return false;
     }
 
     private string PopTaskSourceState(System.Collections.Immutable.ImmutableArray<TypeDesc> parameters, out string options)

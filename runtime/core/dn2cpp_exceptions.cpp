@@ -190,8 +190,8 @@ void dn2cpp_exc_inflight_pop(Dn2CppObject* obj)
         if ((*pp)->obj == obj)
         {
             Dn2CppInflightExcNode* dead = *pp;
-            *pp = dead->next;
             dn2cpp_gc_write_barrier_if_heap(pp); // pp may name the always-rescanned static head
+            *pp = dead->next;
             dead->next = nullptr;
             g_inflight_exc_count--;
             return;
@@ -1377,14 +1377,14 @@ static std::vector<Dn2CppExcFrameEntry>& dn2cpp_exc_fn_index()
     std::call_once(state.once, []
     {
         std::vector<Dn2CppExcFrameEntry> rows;
+        // A packed row decodes on every dereference: decode each method row
+        // and each type's reflection once.
         auto addMethod = [&rows](Dn2CppMetadataHandle<Dn2CppMethodInfo> mi)
         {
-            if (mi->fnPtr != nullptr)
-            {
-                const auto* owner = mi->declaringType;
-                rows.push_back({ reinterpret_cast<uintptr_t>(mi->fnPtr),
-                    owner, nullptr, mi->name, false });
-            }
+            const Dn2CppMethodInfo m = *mi;
+            if (m.fnPtr != nullptr)
+                rows.push_back({ reinterpret_cast<uintptr_t>(m.fnPtr),
+                    m.declaringType, nullptr, m.name, false });
         };
         auto add = [&addMethod](Dn2CppMetadataTable<Dn2CppMethodInfo> table, int32_t count)
         {
@@ -1394,12 +1394,11 @@ static std::vector<Dn2CppExcFrameEntry>& dn2cpp_exc_fn_index()
         const int32_t handleCount = dn2cpp_type_registry_handle_count();
         for (int32_t k = 0; k < handleCount; k++)
         {
-            const Dn2CppTypeInfo* ti = dn2cpp_type_registry_handle(k);
-            add(ti->reflection().methods, ti->reflection().methodCount);
-            add(ti->reflection().ctors, ti->reflection().ctorCount);
-            const auto initializer = ti->reflection().initializer;
-            if (initializer != nullptr)
-                addMethod(initializer);
+            const Dn2CppTypeReflection r = dn2cpp_type_registry_handle(k)->reflection();
+            add(r.methods, r.methodCount);
+            add(r.ctors, r.ctorCount);
+            if (r.initializer != nullptr)
+                addMethod(r.initializer);
         }
         if (const auto* image = g_stack_names.load(std::memory_order_acquire))
         {
@@ -1431,6 +1430,11 @@ static std::vector<Dn2CppExcFrameEntry>& dn2cpp_exc_fn_index()
         // Stable within one function: no type-name reconstruction to sort the index.
         std::stable_sort(rows.begin(), rows.end(),
             [](const Dn2CppExcFrameEntry& a, const Dn2CppExcFrameEntry& b) { return a.fn < b.fn; });
+        size_t distinct = 0;
+        for (size_t i = 0; i < rows.size(); i++)
+            if (i == 0 || rows[i - 1].fn != rows[i].fn)
+                distinct++;
+        state.entries.reserve(distinct);
         for (size_t i = 0; i < rows.size(); i++)
         {
             if (!state.entries.empty() && state.entries.back().fn == rows[i].fn)

@@ -500,7 +500,11 @@ internal sealed partial class Compilation
         var sig = method.Signature;
         NotePreservedType(sig.ReturnType);
         foreach (var type in sig.ParameterTypes) NotePreservedType(type);
-        if (PreservesDeclarationOnly(method))
+        bool closedNonCanonical = !IsOpenGenericMethod(method)
+            && !ContainsGenericVar(method.DeclaringClass)
+            && !IsCanonicalMethod(method);
+        if (PreservesDeclarationOnly(method)
+            || (closedNonCanonical && RefusesBackendCall(method)))
         {
             // The listed row survives a library owner's unreached-row trim and selects no
             // invoker, so a reflective call throws.
@@ -509,9 +513,12 @@ internal sealed partial class Compilation
             return;
         }
         ReachReflectedNetworkFrameworkImport(method);
-        // An explicit root binds an intrinsic-mapped owner's member as a listed row's
-        // invoke does: the row runs the body its direct call lowers to.
-        if (!LowersThroughIntrinsicOwner(method) || !NoteReflectedBody(method, row: true))
+        // An explicit root binds an intrinsic-mapped or backend-lowered member as
+        // InvokeTarget does: the row runs the body its direct call lowers to.
+        bool lowersIntrinsic = LowersThroughIntrinsicOwner(method);
+        bool lowersBackend = closedNonCanonical && LowersBackendCall(method);
+        if (!(lowersIntrinsic || lowersBackend)
+            || !NoteReflectedBody(method, row: lowersIntrinsic))
             Reach(method);
         // Reflection enters a reflected slot through the slot, which reaches the runtime
         // override standing for it.

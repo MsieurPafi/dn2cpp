@@ -3806,6 +3806,30 @@ internal sealed partial class CppEmitter
     /// epilogue references type-infos only for types that are really there.</summary>
     internal bool IsEmitted(ClassInfo cls) => _emit.Contains(cls);
 
+    /// <summary>Whether <paramref name="cls"/> has a complete C++ struct definition emitted.</summary>
+    internal bool HasEmittedStruct(ClassInfo cls)
+    {
+        var carrier = (ClassInfo.ShareStructLayout && cls.SharedOwner is not null) ? cls.SharedOwner : cls;
+        return _emit.Contains(carrier) && !carrier.IsEnum && !carrier.IsInterface
+            && carrier.IntrinsicCppName is null && CoreIntrinsics.SpecialTypeCppName(carrier.FullName) is null;
+    }
+
+    /// <summary>Whether <paramref name="cls"/> has its own C++ instance fields emitted.</summary>
+    internal bool HasEmittedLayout(ClassInfo cls)
+    {
+        var carrier = (ClassInfo.ShareStructLayout && cls.SharedOwner is not null) ? cls.SharedOwner : cls;
+        return HasEmittedStruct(cls) && !IsOpaque(carrier) && !carrier.IsDelegate;
+    }
+
+    /// <summary>Whether <paramref name="f"/> has emitted static storage in the generated header.</summary>
+    internal bool HasEmittedStaticField(FieldInfo f)
+    {
+        if (!f.IsStatic || f.IsLiteral) return false;
+        var cls = f.DeclaringClass;
+        if (_emit.Contains(cls) && !IsOpaque(cls) && !SkipsCanonicalMetadata(cls)) return true;
+        return _c.IntrinsicManagedStaticFields.Contains(f);
+    }
+
     /// <summary>The noted SZArray element types, keyed by the mangle that names
     /// their emitted <c>ti_arr_&lt;key&gt;</c> symbol — exposed so a backend
     /// epilogue can register the precise array type-infos of this compilation.</summary>
@@ -5612,7 +5636,7 @@ internal sealed partial class CppEmitter
         bool refs = declared.ContainsGcReferences();
         string store = MethodCompiler.StoreValue($"o->{field.CppName}", value, refs);
         return refs
-            ? store + " dn2cpp_gc_write_barrier((void*)o);"
+            ? "dn2cpp_gc_write_barrier((void*)o); " + store
             : store;
     }
 
@@ -5792,10 +5816,10 @@ internal sealed partial class CppEmitter
             pre.Add(tagged
                 ? $"Dn2CppArrayRef* {name} = dn2cpp_newarr_ref_t({elemExprs.Count}, {ti});"
                 : $"Dn2CppArrayRef* {name} = dn2cpp_newarr_ref({elemExprs.Count});");
-            for (int i = 0; i < elemExprs.Count; i++)
-                pre.Add($"{name}->data[{i}] = (Dn2CppObject*)({elemExprs[i]});");
             if (elemExprs.Count > 0)
                 pre.Add($"dn2cpp_gc_write_barrier((void*){name});");
+            for (int i = 0; i < elemExprs.Count; i++)
+                pre.Add($"{name}->data[{i}] = (Dn2CppObject*)({elemExprs[i]});");
         }
         else if (hdr == "Dn2CppArrayI4*")
         {
@@ -5934,7 +5958,7 @@ internal sealed partial class CppEmitter
 
     // This pointer spelling is a value payload, not a managed object reference.
     private static bool IsPointerSpelledValue(TypeDesc type) =>
-        type is { Kind: TypeKind.External, ExternalName: "System.RuntimeTypeHandle" }
+        type is { Kind: TypeKind.External, ExternalName: "System.RuntimeTypeHandle" or "System.RuntimeFieldHandle" }
         || MethodCompiler.IntrinsicPointerValueType(type) is not null;
 
     /// <summary>Whether what a call through the row of <paramref name="m"/> enters takes headerless
@@ -7839,10 +7863,11 @@ internal sealed partial class CppEmitter
             sb.AppendLine("    intptr_t ip = (intptr_t)p;");
             sb.AppendLine($"    auto* dg = ({cls.CppStructName}*)dn2cpp_alloc(sizeof({cls.CppStructName}));");
             sb.AppendLine($"    ((Dn2CppObject*)dg)->type = {TypeInfoRef(cls, "Marshal function-pointer delegate wrapper")};");
-            sb.AppendLine("    dg->f_target = dn2cpp_box(&dn2cpp_intptr_type, &ip, sizeof(intptr_t));");
+            sb.AppendLine("    Dn2CppObject* boxedIp = dn2cpp_box(&dn2cpp_intptr_type, &ip, sizeof(intptr_t));");
+            sb.AppendLine("    dn2cpp_gc_write_barrier((void*)dg);");
+            sb.AppendLine("    dg->f_target = boxedIp;");
             sb.AppendLine($"    dg->f_method = (void*)&dn2cpp_fpfwd_{cls.CppName};");
             sb.AppendLine("    dg->f_prev = nullptr;");
-            sb.AppendLine("    dn2cpp_gc_write_barrier((void*)dg);");
             sb.AppendLine("    return (Dn2CppObject*)dg;");
             sb.AppendLine("}");
         }
@@ -8505,12 +8530,10 @@ internal sealed partial class CppEmitter
             // marshal-out: native -> managed (string decoded; a native-replaced pointer freed).
             o.Data.AppendLine($"void dn2cpp_marshalout_{cls.CppName}({tn}* src, {tm}* dst, {tn}* insnap)");
             o.Data.AppendLine("{");
+            if (fields.Any(f => f.Type.ContainsGcReferences()))
+                o.Data.AppendLine("    dn2cpp_gc_write_barrier_if_heap((void*)dst);");
             foreach (var f in fields)
-            {
                 o.Data.AppendLine("    " + MarshalOutField(o.Data, f, unicode));
-                if (f.Type.ContainsGcReferences())
-                    o.Data.AppendLine("    dn2cpp_gc_write_barrier_if_heap((void*)dst);");
-            }
             o.Data.AppendLine("}");
         }
         o.Header.AppendLine();
@@ -9418,6 +9441,8 @@ internal sealed partial class CppEmitter
             return ise;
         // These runtime representations are sized only for the cache's gap walk;
         // ordinary explicit-layout support retains its existing field policy.
+        if (ct is "Dn2CppGCHandle" or "Dn2CppDependentHandle")
+            return (ptr, ptr);
         if (taskCache)
         {
             switch (ct)
@@ -10531,6 +10556,11 @@ internal sealed class CppOutput
         }
         _metaCur!.AppendLine(block);
         _metaBytes += block.Length + 1;
+    }
+
+    public void AppendToCurrentMetadataChunk(string block)
+    {
+        (_metaCur ?? Data).AppendLine(block);
     }
 
     /// <summary>Writes out the still-open chunk of each stream. Called once, at the end

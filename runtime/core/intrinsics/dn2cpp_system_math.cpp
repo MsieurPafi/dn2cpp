@@ -79,7 +79,7 @@ int32_t dn2cpp_math_ilogb_f(float x)
 // x64-only, so the <intrin.h> _umul128/_mul128 pair is always available (the
 // same MSVC/clang split as dn2cpp_system_decimal.cpp's dec_u128).
 
-#if !(defined(_MSC_VER) && !defined(__clang__))
+#if defined(__SIZEOF_INT128__)
 
 // Math.BigMul(ulong a, ulong b, out ulong low): the unsigned high half.
 uint64_t dn2cpp_math_bigmul_u64(uint64_t a, uint64_t b, uint64_t* low)
@@ -98,7 +98,7 @@ int64_t dn2cpp_math_bigmul_i64(int64_t a, int64_t b, int64_t* low)
     return (int64_t)(uint64_t)((unsigned __int128)p >> 64);
 }
 
-#else
+#elif defined(_MSC_VER) && !defined(__clang__)
 
 uint64_t dn2cpp_math_bigmul_u64(uint64_t a, uint64_t b, uint64_t* low)
 {
@@ -112,6 +112,31 @@ int64_t dn2cpp_math_bigmul_i64(int64_t a, int64_t b, int64_t* low)
     __int64 hi;
     *dn2cpp_null_check(low) = _mul128(a, b, &hi);
     return hi;
+}
+
+#else
+
+uint64_t dn2cpp_math_bigmul_u64(uint64_t a, uint64_t b, uint64_t* low)
+{
+    uint64_t a0 = (uint32_t)a, a1 = a >> 32;
+    uint64_t b0 = (uint32_t)b, b1 = b >> 32;
+    uint64_t p00 = a0 * b0;
+    uint64_t p01 = a0 * b1;
+    uint64_t p10 = a1 * b0;
+    uint64_t p11 = a1 * b1;
+    uint64_t mid = (p00 >> 32) + (uint32_t)p01 + (uint32_t)p10;
+    *dn2cpp_null_check(low) = (p00 & 0xFFFFFFFFULL) | (mid << 32);
+    return p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
+}
+
+int64_t dn2cpp_math_bigmul_i64(int64_t a, int64_t b, int64_t* low)
+{
+    uint64_t ulow = 0;
+    uint64_t hi = dn2cpp_math_bigmul_u64((uint64_t)a, (uint64_t)b, &ulow);
+    if (a < 0) hi -= (uint64_t)b;
+    if (b < 0) hi -= (uint64_t)a;
+    *dn2cpp_null_check(low) = (int64_t)ulow;
+    return (int64_t)hi;
 }
 
 #endif

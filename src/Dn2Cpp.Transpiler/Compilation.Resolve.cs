@@ -1492,6 +1492,20 @@ internal sealed partial class Compilation
                 IsStatic = true,
             };
         }
+        if (fld is null && cls.FullName == "System.Decimal")
+        {
+            if (name == "flags") fld = cls.Fields.FirstOrDefault(f => f.Name == "_flags");
+            else if (name == "hi") fld = cls.Fields.FirstOrDefault(f => f.Name == "_hi32");
+            else if (name == "ulomidLE") fld = cls.Fields.FirstOrDefault(f => f.Name == "_lo64");
+            else if (name is "lo" or "mid")
+                fld = new FieldInfo
+                {
+                    DeclaringClass = cls,
+                    Name = name == "lo" ? "_mono_lo32" : "_mono_mid32",
+                    Type = TypeDesc.MakePrimitive(PrimitiveTypeCode.Int32),
+                    IsStatic = false,
+                };
+        }
         if (fld is null)
             throw new NotSupportedException(
                 $"field '{name}' not found on {cls.FullName} "

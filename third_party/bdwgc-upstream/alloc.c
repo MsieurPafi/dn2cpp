@@ -268,7 +268,7 @@ GC_API GC_stop_func GC_CALL GC_get_stop_func(void)
     if ((*GC_default_stop_func)())
       return(1);
 
-    if ((count++ & 3) != 0) return(0);
+    if (GC_time_limit > 4 && (count++ & 3) != 0) return(0);
     GET_TIME(current_time);
     time_diff = MS_TIME_DIFF(current_time,GC_start_time);
     nsec_diff = NS_FRAC_TIME_DIFF(current_time, GC_start_time);

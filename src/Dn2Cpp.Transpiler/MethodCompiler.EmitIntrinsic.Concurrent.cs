@@ -171,6 +171,9 @@ internal sealed partial class MethodCompiler
                 string ok = NewTemp("int32_t");
                 Emit($"{ok} = dn2cpp_blockingcoll_trytake((Dn2CppObject*)({coll.Expr}), {ms}, &{box}{cancellation});");
                 string ct = CppTypes.Of(elemT);
+                // Dirtied before the `out` store (dn2cpp_gc_write_barrier); `box` holds the value.
+                if (elemT.ContainsGcReferences())
+                    Emit($"dn2cpp_gc_write_barrier_if_heap((void*)({itemRef.Expr}));");
                 if (CppTypes.KindOf(elemT) == StackKind.Ref)
                 {
                     // On failure `box` is null, which is exactly default(T) for a reference.
@@ -204,8 +207,6 @@ internal sealed partial class MethodCompiler
                     Emit($"*(({st}*)({itemRef.Expr})) = ({st})0;"); // default(T) on the !ok path
                     Emit($"if ({ok}) *(({st}*)({itemRef.Expr})) = ({st})(*(({ct}*)dn2cpp_unbox({box}, {ti})));");
                 }
-                if (elemT.ContainsGcReferences())
-                    Emit($"if ({ok}) dn2cpp_gc_write_barrier_if_heap((void*)({itemRef.Expr}));");
                 Push(StackKind.I4, "int32_t", ok);
                 return true;
             }

@@ -244,9 +244,9 @@ internal sealed partial class MethodCompiler
                 var size = Pop();
                 var val = Pop();
                 var dest = Pop();
-                Emit($"std::memset((void*)({dest.Expr}), (int)({val.Expr}), (size_t)({size.Expr}));");
                 // Untyped destination: barrier conservatively (see CopyBlock above).
                 Emit($"dn2cpp_gc_write_barrier_if_heap((void*)({dest.Expr}));");
+                Emit($"std::memset((void*)({dest.Expr}), (int)({val.Expr}), (size_t)({size.Expr}));");
                 return true;
             }
 

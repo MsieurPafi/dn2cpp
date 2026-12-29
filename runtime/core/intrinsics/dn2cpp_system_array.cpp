@@ -221,6 +221,8 @@ static void dn2cpp_stable_sort_ref(Dn2CppObject** p, int32_t n, void* ctx,
     Dn2CppObject** dst = scratch;
     for (int32_t width = 1; width < n; width *= 2)
     {
+        // Each pass writes dst with plain stores: dirtied first (dn2cpp_gc_write_barrier).
+        dn2cpp_gc_write_barrier_if_heap(dst);
         for (int32_t lo = 0; lo < n; lo += 2 * width)
         {
             int32_t mid = lo + width < n ? lo + width : n;
@@ -243,7 +245,10 @@ static void dn2cpp_stable_sort_ref(Dn2CppObject** p, int32_t n, void* ctx,
         dst = t;
     }
     if (src != p)
+    {
+        dn2cpp_gc_write_barrier_if_heap(p);
         std::memcpy(p, src, sizeof(Dn2CppObject*) * static_cast<size_t>(n));
+    }
 }
 
 void dn2cpp_array_sort_cmp_ref(Dn2CppArrayRef* a, int32_t start, int32_t count, void* ctx, int32_t (*cmp)(void*, Dn2CppObject*, Dn2CppObject*))
@@ -369,6 +374,7 @@ static void dn2cpp_stable_sort_n(char* base, int32_t n, size_t es, void* ctx,
     char* dst = scratch;
     for (int32_t width = 1; width < n; width *= 2)
     {
+        dn2cpp_gc_write_barrier_if_heap(dst);
         for (int32_t lo = 0; lo < n; lo += 2 * width)
         {
             int32_t mid = lo + width < n ? lo + width : n;
@@ -391,7 +397,10 @@ static void dn2cpp_stable_sort_n(char* base, int32_t n, size_t es, void* ctx,
         dst = t;
     }
     if (src != base)
+    {
+        dn2cpp_gc_write_barrier_if_heap(base);
         std::memcpy(base, src, es * static_cast<size_t>(n));
+    }
 }
 
 void dn2cpp_array_sort_cmp_n(Dn2CppArrayN* a, int32_t start, int32_t count, void* ctx,

@@ -27,7 +27,7 @@ internal sealed partial class CppEmitter
     // Validate while the source row and its pool are still live; no decoded program
     // graph survives the streaming metadata block.
     private void ValidateMetadataRow(string rowType, string symbol, int rowIndex, MetadataValue[] source,
-        MetadataBlock block, IReadOnlyList<byte> bytes, int start)
+        int expectedBlockId, MetadataBlock block, IReadOnlyList<byte> bytes, int start)
     {
         InvalidOperationException Invalid(string message, int field = -1)
         {
@@ -43,7 +43,7 @@ internal sealed partial class CppEmitter
         int position = start;
         ulong blockId = ReadMetadataUnsigned(bytes, ref position, bytes.Count);
         ulong length = ReadMetadataUnsigned(bytes, ref position, bytes.Count);
-        if (blockId != (ulong)block.Id || length != (ulong)(bytes.Count - start) || (length & 1) != 0)
+        if (blockId != (ulong)expectedBlockId || length != (ulong)(bytes.Count - start) || (length & 1) != 0)
             throw Invalid("Invalid metadata record header.");
         int end = start + (int)length;
         ulong presence = ReadMetadataUnsigned(bytes, ref position, end);

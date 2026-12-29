@@ -1472,6 +1472,16 @@ void dn2cpp_array_check_element_type(const Dn2CppTypeInfo* value, const Dn2CppTy
         dn2cpp_throw_of(&dn2cpp_array_type_mismatch_exception_type);
 }
 
+void dn2cpp_array_check_store_ref_slow(Dn2CppObject* arr, Dn2CppObject* value)
+{
+    const Dn2CppTypeInfo* element = arr->type->elementType;
+    if (dn2cpp_typeinfo_assignable(value->type, element) == 0)
+    {
+        dn2cpp_array_mismatch_report("stelem", arr, nullptr, value);
+        dn2cpp_throw_of(&dn2cpp_array_type_mismatch_exception_type);
+    }
+}
+
 // ---- castclass/isinst with an NFI-mapped target ----------------------------
 // (CultureInfo / NumberFormatInfo — the managed
 // types the transpiler lowers to `const Dn2CppNumberFormatInfo*`.) The source
@@ -1528,6 +1538,8 @@ const Dn2CppNumberFormatInfo* dn2cpp_nfi_isinst(Dn2CppObject* o, int32_t kind,
 
 Dn2CppObject* dn2cpp_box(const Dn2CppTypeInfo* ti, const void* value, size_t size)
 {
+    if (ti != nullptr && (ti->flags & (DN2CPP_TF_PRIMITIVE | DN2CPP_TF_ENUM)) != 0)
+        return dn2cpp_box_large_no_refs(ti, value, size);
     auto* obj = static_cast<Dn2CppObject*>(dn2cpp_alloc(sizeof(Dn2CppObject) + size));
     obj->type = ti;
     // Only payloads narrower than a pointer rule out references by size alone.
@@ -1544,7 +1556,7 @@ Dn2CppObject* dn2cpp_box(const Dn2CppTypeInfo* ti, const void* value, size_t siz
 
 Dn2CppObject* dn2cpp_box_large_no_refs(const Dn2CppTypeInfo* ti, const void* value, size_t size)
 {
-    auto* obj = static_cast<Dn2CppObject*>(dn2cpp_alloc(sizeof(Dn2CppObject) + size));
+    auto* obj = static_cast<Dn2CppObject*>(dn2cpp_alloc_atomic(sizeof(Dn2CppObject) + size));
     obj->type = ti;
     std::memcpy(obj + 1, value, size);
     return obj;
@@ -1575,7 +1587,7 @@ static bool dn2cpp_unbox_compatible(const Dn2CppTypeInfo* st, const Dn2CppTypeIn
     return su->name != nullptr && du->name != nullptr && std::strcmp(su->name, du->name) == 0;
 }
 
-void* dn2cpp_unbox(Dn2CppObject* obj, const Dn2CppTypeInfo* ti)
+void* dn2cpp_unbox_slow(Dn2CppObject* obj, const Dn2CppTypeInfo* ti)
 {
     if (obj == nullptr)
         dn2cpp_throw_null_reference();

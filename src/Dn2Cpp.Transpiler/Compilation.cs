@@ -558,6 +558,7 @@ internal sealed partial class Compilation
         if (!reflectionTrimLevel.IsValid())
             throw new NotSupportedException("Unknown reflection trim level: " + reflectionTrimLevel);
         _reflectionTrimLevel = reflectionTrimLevel;
+        MonoFloatSemantics = options.FloatSemantics == FloatSemantics.Mono;
         _reflectionRoots = (options.ReflectionRoots ?? Array.Empty<string>()).Distinct(StringComparer.Ordinal)
             .Select(text => (text, Dn2Cpp.ReflectionTypeName.Parse(text)
                 ?? throw new NotSupportedException("--reflection-root: invalid CLR type name " + text))).ToArray();
@@ -1387,6 +1388,8 @@ internal sealed partial class Compilation
             VisitNamedInterfaces(argument, visit);
     }
 
+    /// <summary><see cref="FloatSemantics.Mono"/> was requested.</summary>
+    internal bool MonoFloatSemantics { get; }
     /// <summary>Materializes the reflection keep-set. Called by the emitter immediately
     /// before <c>EmitTypeInfos</c>, after <c>ComputeEmitted</c>'s delegate-invoker pass
     /// has finalized <see cref="ReferencedTypes"/> for Conservative. Selected delegate
@@ -1418,6 +1421,8 @@ internal sealed partial class Compilation
                 delegates.Add(cls);
             else if (conservative && (cls.Module == AppModule
                 || ReferencedTypes.Contains(cls) && !_identityOnlyReferences.Contains(cls)))
+                keep.Add(cls);
+            else if (_backend?.KeepReflectionMetadata(cls) == true)
                 keep.Add(cls);
             // The escape hatch. rootsHit records the ROOT that matched, not the class, because
             // that is what the typo check below is asking about.
@@ -3774,7 +3779,7 @@ internal sealed partial class Compilation
                 return false;
             var itf = Instantiate(cands[0].Item1, cands[0].Item2, new[] { element });
             EnsureCompleted(itf);
-            NoteReferencedType(itf);
+            NoteTypeIdentityClosure(TypeDesc.MakeClass(itf), keepSeed: false);
             itfs.Add(itf);
         }
         ArrayGenericItfRowElements[key] = itfs;
@@ -3831,7 +3836,7 @@ internal sealed partial class Compilation
                 continue;
             result.Add(new ArrayItfDispatch(itf, methods));
             // The closed interface type-info must be emitted for the entry's `&ti` to link.
-            NoteReferencedType(itf);
+            NoteTypeIdentityClosure(TypeDesc.MakeClass(itf), keepSeed: false);
         }
         return result;
     }
@@ -3970,7 +3975,7 @@ internal sealed partial class Compilation
                 continue;
             dispatches.Add(new ArrayItfDispatch(itf, methods));
             // The closed interface type-info must be emitted for the entry's `&ti` to link.
-            NoteReferencedType(itf);
+            NoteTypeIdentityClosure(TypeDesc.MakeClass(itf), keepSeed: false);
         }
         StringInterfaces = new StringInterfaceInfo(strCls, dispatches);
         // The enumeration triple over char: GetEnumerator/get_Current/MoveNext are
@@ -4045,7 +4050,7 @@ internal sealed partial class Compilation
                 continue;
             dispatches.Add(new ArrayItfDispatch(itf, methods));
             // The closed interface type-info must be emitted for the entry's `&ti` to link.
-            NoteReferencedType(itf);
+            NoteTypeIdentityClosure(TypeDesc.MakeClass(itf), keepSeed: false);
         }
         EnumInterfaces = new EnumInterfaceInfo(enCls, dispatches);
         // Join System.Enum into the used-virtual cross product (interface slots only —
@@ -5377,7 +5382,7 @@ internal sealed partial class Compilation
                 continue;
             dispatches.Add(new ArrayItfDispatch(itf, methods));
             // The closed interface type-info must be emitted for the entry's `&ti` to link.
-            NoteReferencedType(itf);
+            NoteTypeIdentityClosure(TypeDesc.MakeClass(itf), keepSeed: false);
         }
         MdArrayInterfaces = new MdArrayItfInfo(cls, ctor, dispatches);
         // Wiring happens during body compilation; drain now so the emit fixpoint
@@ -5469,7 +5474,7 @@ internal sealed partial class Compilation
             itfs.Add(cls);
         }
         foreach (var itf in itfs)
-            NoteReferencedType(itf);
+            NoteTypeIdentityClosure(TypeDesc.MakeClass(itf), keepSeed: false);
         ArrayNongenericInterfaces = itfs;
         return true;
     }

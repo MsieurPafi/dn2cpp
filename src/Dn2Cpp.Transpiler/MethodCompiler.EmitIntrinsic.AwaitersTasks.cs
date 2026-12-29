@@ -347,8 +347,8 @@ internal sealed partial class MethodCompiler
                 {
                     string awaiter = ValueTaskSourceAwaiter(vtsItf);
                     var vtsSelf = Pop(); // ref this (address of the ValueTask being initialized)
-                    Emit(StoreThrough(vtsSelf, "Dn2CppTaskAwaiter", awaiter, release: true));
                     Emit($"dn2cpp_gc_write_barrier_if_heap((void*)({vtsSelf.Expr}));");
+                    Emit(StoreThrough(vtsSelf, "Dn2CppTaskAwaiter", awaiter, release: true));
                     return true;
                 }
                 if (sig.ParameterTypes.Length != 1)
@@ -362,8 +362,10 @@ internal sealed partial class MethodCompiler
                 string task = fromTask
                     ? $"(Dn2CppTask*)({arg.Expr})"
                     : StampTask(TaskFromResult(arg, sig.ParameterTypes[0]), TaskTypeForResult(sig.ParameterTypes[0]));
-                Emit(StoreThrough(self, "Dn2CppTaskAwaiter", $"Dn2CppTaskAwaiter{{ {task} }}", release: true));
+                string taskT = NewTemp("Dn2CppTask*");
+                Emit($"{taskT} = {task};");
                 Emit($"dn2cpp_gc_write_barrier_if_heap((void*)({self.Expr}));");
+                Emit(StoreThrough(self, "Dn2CppTaskAwaiter", $"Dn2CppTaskAwaiter{{ {taskT} }}", release: true));
                 return true;
             }
             case ("System.Threading.Tasks.ValueTask", "GetAwaiter"):
@@ -569,8 +571,10 @@ internal sealed partial class MethodCompiler
             {
                 string value = EmitCancellationTokenCtorExpr(sig);
                 var self = Pop(); // ref this
-                Emit(StoreThrough(self, "Dn2CppCancelToken", value, release: true));
+                string tokenT = NewTemp("Dn2CppCancelToken");
+                Emit($"{tokenT} = {value};");
                 Emit($"dn2cpp_gc_write_barrier_if_heap((void*)({self.Expr}));");
+                Emit(StoreThrough(self, "Dn2CppCancelToken", tokenT, release: true));
                 return true;
             }
             case ("System.Threading.CancellationToken", "get_None"):

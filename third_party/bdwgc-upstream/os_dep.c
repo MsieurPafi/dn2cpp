@@ -4222,6 +4222,7 @@ GC_INNER GC_bool GC_dirty_init(void)
 
 #ifndef GC_DISABLE_INCREMENTAL
   GC_INNER GC_bool GC_manual_vdb = FALSE;
+  volatile GC_word *GC_manual_vdb_dirty_pages = NULL;
 
   /* Manually mark the page containing p as dirty.  Logically, this     */
   /* dirties the entire object.                                         */

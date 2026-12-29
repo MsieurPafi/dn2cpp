@@ -130,6 +130,11 @@ internal interface IEmitBackend
     /// <see cref="AttributeReadClasses"/>. Default: none.</summary>
     IEnumerable<Module> AttributeReadAssemblies(Compilation c) => Array.Empty<Module>();
 
+    /// <summary>Whether <paramref name="cls"/> must keep its reflection member metadata
+    /// under <c>--trim-reflection</c> (for example, engine component subclasses whose
+    /// methods are resolved by name via <c>Type.GetMethod</c> at runtime). Default: false.</summary>
+    bool KeepReflectionMetadata(ClassInfo cls) => false;
+
     /// <summary>Backend-specific bounded methods, merged with the core BCL set in
     /// <see cref="CoreIntrinsics"/> (see <see cref="Compilation.IsBoundedMethod"/>):
     /// each (declaring type full name, method name) pair names a method whose

@@ -47,11 +47,11 @@ inline void* dn2cpp_flow_continuation(void (*fn)(void*), void* state)
 {
     Dn2CppObject* context = dn2cpp_exec_ctx_capture();
     auto* flow = static_cast<Dn2CppFlowContinuation*>(dn2cpp_alloc(sizeof(Dn2CppFlowContinuation)));
+    dn2cpp_gc_write_barrier(flow);
     flow->type = &dn2cpp_object_type;
     flow->context = context;
     flow->fn = fn;
     flow->state = state;
-    dn2cpp_gc_write_barrier(flow);
     return flow;
 }
 
@@ -96,12 +96,12 @@ Dn2CppObject* dn2cpp_flow_delegate(Dn2CppObject* inner)
     if (context == nullptr)
         return inner;
     auto* flow = static_cast<Dn2CppFlowDelegate*>(dn2cpp_alloc(sizeof(Dn2CppFlowDelegate)));
+    dn2cpp_gc_write_barrier(flow);
     flow->type = inner->type;
     flow->target = flow;
     flow->method = reinterpret_cast<void*>(&dn2cpp_flow_thunk<R, A...>);
     flow->context = context;
     flow->inner = static_cast<Dn2CppDelegate*>(inner);
-    dn2cpp_gc_write_barrier(flow);
     return flow;
 }
 

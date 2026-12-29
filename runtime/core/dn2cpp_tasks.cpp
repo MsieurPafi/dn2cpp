@@ -36,7 +36,9 @@
 #endif
 #include <thread>              // real OS threads (Thread, worker pool)
 #include <mutex>               // scheduler run-queue + task-completion + console locks
+#ifndef __vita__
 #include <condition_variable> // task_block sleeps until a cross-thread completion
+#endif
 #include <atomic>             // g_inflight_async_tasks, real Interlocked
 #include <deque>             // Task.Run worker-pool work queue
 #include <new>               // placement new (in-place ctor of a GC-allocated Timer)
@@ -525,10 +527,10 @@ static Dn2CppTask* dn2cpp_task_new_succeeded(uint64_t result, bool doNotDispose,
 #endif
     auto* t = dn2cpp_task_alloc();
     t->startKind.store(DN2CPP_TASK_ORIGIN_PRECOMPLETED, std::memory_order_relaxed);
+    dn2cpp_gc_write_barrier(&t->result);
     t->result = result;
     t->disposed = doNotDispose ? -1 : 0;
     t->workerDispatch = dispatch;
-    dn2cpp_gc_write_barrier(&t->result);
     // Last and with release: a thread that reads this status with acquire also sees the
     // fields above.
     t->status.store(DN2CPP_TASK_SUCCEEDED, std::memory_order_release);
@@ -881,7 +883,7 @@ struct Dn2CppScheduler
     std::atomic<bool> pool_local_principal{false}; // transitions under mtx; read by pool wait
     // An idle worker sleeps on its own variable under g_pool_mtx. Targeted
     // wakes include owner-affine work and changes to this worker's timers.
-    std::condition_variable pool_cv;
+    Dn2CppBaseCondVar pool_cv;
     bool pool_asleep = false;            // guarded by g_pool_mtx: listed in g_pool_sleepers
     bool pool_item_left = false;         // guarded by g_pool_mtx: woken for an item another worker left
     std::mutex mtx;                      // guards continuation and timer lists
@@ -995,7 +997,7 @@ static void dn2cpp_sched_wake_all(Dn2CppScheduler* except = nullptr)
 }
 
 static std::mutex& g_entry_mtx = dn2cpp_never_destroyed<std::mutex>();
-static std::condition_variable& g_entry_cv = dn2cpp_never_destroyed<std::condition_variable>();
+static Dn2CppBaseCondVar& g_entry_cv = dn2cpp_never_destroyed<Dn2CppBaseCondVar>();
 static Dn2CppTaskEntryScope* g_entries;
 static thread_local Dn2CppTaskEntryScope* t_entry = nullptr;
 static std::atomic<int> g_parked_entries{0};
@@ -1500,8 +1502,8 @@ static void dn2cpp_sched_post_to(Dn2CppScheduler* s, void (*fn)(void*), void* st
 {
     auto* c = static_cast<Dn2CppCont*>(dn2cpp_alloc(sizeof(Dn2CppCont)));
     c->fn = fn;
-    c->state = state;
     dn2cpp_gc_write_barrier(&c->state);
+    c->state = state;
     c->owner = s;
     c->capturedContext = dn2cpp_has_custom_sync_context();
     c->resumeMode = Dn2CppResumeScope::current();
@@ -1812,8 +1814,8 @@ static Dn2CppCont* dn2cpp_task_publish_locked(Dn2CppTask* t, int32_t status, uin
 {
     if (status == DN2CPP_TASK_CANCELED)
         dn2cpp_gc_store_ref(&t->cancellationSource, source);
-    t->result = result;
     dn2cpp_gc_write_barrier(&t->result);
+    t->result = result;
     dn2cpp_gc_store_ref(&t->exception, exception);
     // Settled last, with release: await-registration gates on it under this
     // lock, and the drain reads it — and then result/exception — without it.
@@ -2038,8 +2040,8 @@ static Dn2CppCont* dn2cpp_task_register_cont(Dn2CppTask* t, void (*fn)(void*), v
     // Allocate before locking, including when completion already won.
     auto* c = static_cast<Dn2CppCont*>(dn2cpp_alloc(sizeof(Dn2CppCont)));
     c->fn = fn;
-    c->state = state;
     dn2cpp_gc_write_barrier(&c->state);
+    c->state = state;
     c->owner = synchronous ? nullptr : dn2cpp_sched_self();
     c->capturedContext = needsOwner;
     c->resumeMode = Dn2CppResumeScope::current();
@@ -2671,7 +2673,7 @@ struct Dn2CppWallDeadline
 };
 
 static std::mutex& g_deadline_mtx = dn2cpp_never_destroyed<std::mutex>();
-static std::condition_variable& g_deadline_cv = dn2cpp_never_destroyed<std::condition_variable>();
+static Dn2CppBaseCondVar& g_deadline_cv = dn2cpp_never_destroyed<Dn2CppBaseCondVar>();
 static std::thread& g_deadline_worker = dn2cpp_never_destroyed<std::thread>();
 static DN2CPP_GC_STATIC_ROOT Dn2CppWallDeadline* g_deadline_head = nullptr;
 static DN2CPP_GC_STATIC_ROOT Dn2CppWallDeadline* g_deadline_tail = nullptr;
@@ -2683,8 +2685,8 @@ static bool g_deadline_stop = false, g_deadline_exited = false, g_deadline_firin
 // No callback worker is needed for ordinary waits; reuse idle workers and only
 // add one when queued managed posts would otherwise have no available worker.
 static DN2CPP_GC_STATIC_ROOT Dn2CppJoinDrain::Queue g_deadline_posts{};
-static std::condition_variable& g_deadline_post_cv = dn2cpp_never_destroyed<std::condition_variable>();
-static std::condition_variable& g_deadline_idle_cv = dn2cpp_never_destroyed<std::condition_variable>();
+static Dn2CppBaseCondVar& g_deadline_post_cv = dn2cpp_never_destroyed<Dn2CppBaseCondVar>();
+static Dn2CppBaseCondVar& g_deadline_idle_cv = dn2cpp_never_destroyed<Dn2CppBaseCondVar>();
 static std::vector<std::thread>& g_deadline_post_threads = dn2cpp_never_destroyed<std::vector<std::thread>>();
 static size_t g_deadline_post_available = 0, g_deadline_post_outstanding = 0, g_deadline_post_live = 0;
 
@@ -3305,9 +3307,8 @@ static void dn2cpp_when_all_void_one(void* p)
     if (entry->task->status == DN2CPP_TASK_CANCELED)
     {
         Dn2CppTask* empty = nullptr;
-        if (entry->join->firstCanceled.compare_exchange_strong(empty, entry->task,
-            std::memory_order_acq_rel))
-            dn2cpp_gc_write_barrier(&entry->join->firstCanceled);
+        dn2cpp_gc_write_barrier(&entry->join->firstCanceled);
+        entry->join->firstCanceled.compare_exchange_strong(empty, entry->task, std::memory_order_acq_rel);
     }
     dn2cpp_when_all_one(entry->join);
 }
@@ -3618,8 +3619,8 @@ static Dn2CppObject* dn2cpp_make_canceled_exception_of(const Dn2CppTypeInfo* ti,
             dn2cpp_throw_platform_not_supported("OperationCanceledException token layout is unavailable");
         auto* slot = reinterpret_cast<char*>(o) + offset;
         Dn2CppCancelToken token{source};
-        std::memcpy(slot, &token, sizeof(token));
         dn2cpp_gc_write_barrier(slot);
+        std::memcpy(slot, &token, sizeof(token));
     }
     return o;
 }
@@ -3698,8 +3699,8 @@ static int32_t dn2cpp_task_try_complete_locked(Dn2CppTask* t, int32_t status, ui
     dn2cpp_task_inherit_unbound(t, forwardedFrom);
     if (status == DN2CPP_TASK_CANCELED)
         dn2cpp_gc_store_ref(&t->cancellationSource, source);
-    t->result = result;
     dn2cpp_gc_write_barrier(&t->result);
+    t->result = result;
     dn2cpp_gc_store_ref(&t->exception, exception);
     dn2cpp_gc_store_ref(&t->exceptionAggregate, aggregate);
     dn2cpp_task_publish_status_locked(t, status, inheritDispatch);
@@ -4095,7 +4096,7 @@ static void dn2cpp_cancel_delegate_task(Dn2CppCancelReg* registration)
 // source keeps Dn2CppCancelSource a plain GC block with no members needing a constructor
 // (contrast Dn2CppManagedTimer, which is placement-new'd for exactly that reason); the
 // spurious wakeups cost a predicate re-test on a handful of threads.
-static std::condition_variable& g_cts_timer_cv = dn2cpp_never_destroyed<std::condition_variable>();
+static Dn2CppBaseCondVar& g_cts_timer_cv = dn2cpp_never_destroyed<Dn2CppBaseCondVar>();
 
 extern const Dn2CppType dn2cpp_cancel_source_type_obj;
 Dn2CppTypeInfo dn2cpp_cancel_source_type =
@@ -5658,7 +5659,7 @@ struct Dn2CppWorkItem
 };
 
 static std::mutex& g_pool_mtx = dn2cpp_never_destroyed<std::mutex>();
-static std::condition_variable& g_pool_cv = dn2cpp_never_destroyed<std::condition_variable>(); // the quiescer waits here
+static Dn2CppBaseCondVar& g_pool_cv = dn2cpp_never_destroyed<Dn2CppBaseCondVar>(); // the quiescer waits here
 static std::deque<Dn2CppWorkItem>& g_pool_q = dn2cpp_never_destroyed<std::deque<Dn2CppWorkItem>>();
 // Worker handles are retained, not detached: a host that unloads this library
 // (dlclose unmaps the code the workers execute) must be able to stop and join
@@ -5721,8 +5722,8 @@ static void dn2cpp_pool_unlink_locked(Dn2CppPoolNode* node)
     {
         if (*pp == node)
         {
-            *pp = node->next;
             dn2cpp_gc_write_barrier_if_heap(pp); // pp may name the always-rescanned static head
+            *pp = node->next;
             node->next = nullptr;
             break;
         }
@@ -5908,7 +5909,11 @@ static void dn2cpp_pool_worker()
                 if (localWake == Dn2CppTaskClock::time_point::min())
                     scheduler->pool_cv.wait(lk);
                 else
+#ifdef __vita__
+                    expired = !scheduler->pool_cv.wait_until(lk, localWake);
+#else
                     expired = scheduler->pool_cv.wait_until(lk, localWake) == std::cv_status::timeout;
+#endif
             }
             dn2cpp_pool_unlist_sleeper_locked(scheduler);
             if (g_pool_stop)

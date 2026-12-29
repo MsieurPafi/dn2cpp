@@ -521,7 +521,11 @@ internal sealed partial class MethodCompiler : IEvalStack
         _backend = backend;
         _intrinsics = backend?.CallIntrinsics;
         _nullReceiverDictionaryChecks = nullReceiverDictionaryChecks;
+        _monoFloat = c.MonoFloatSemantics && c.IsUserModule(_module);
     }
+
+    /// <summary>float32 arithmetic in this body follows <see cref="FloatSemantics.Mono"/>.</summary>
+    private readonly bool _monoFloat;
 
     /// <summary>Marks <paramref name="cls"/> and its base chain as referenced so
     /// their type-infos are emitted. Used by call intrinsics that materialize a
@@ -925,6 +929,7 @@ internal sealed partial class MethodCompiler : IEvalStack
             return FinishBody();
 
         PrepareStaticDelegatePointerChains(insns, bodyBlock);
+        _dominatingGuards.Clear();
         int insnBodyEnd = _body.Length;
         // Do not elide an allocation at a region boundary or inside a handler
         // that could observe its failure. Leave async bookkeeping unchanged.
@@ -1653,9 +1658,9 @@ internal sealed partial class MethodCompiler : IEvalStack
                 Emit($"if ({owner}->type != &dn2cpp_type_type) dn2cpp_throw_platform_not_supported(\"RuntimeTypeCache generic definition requires a canonical runtime Type\");");
                 string result = NewTemp("Dn2CppType*");
                 Emit($"{result} = dn2cpp_type_is_generic_type_definition(dn2cpp_type_require({owner})) ? {owner} : dn2cpp_type_get_generic_type_definition({owner});");
-                // Match stfld: publish only after lookup succeeds, then mark the actual cache object.
-                Emit(StoreValue(FieldAccess(cls, resultField, cache), $"({LayoutFieldType(cls, resultField)}){result}", release: true));
+                // Match stfld: publish only after lookup succeeds, dirtying the cache object first.
                 Emit($"dn2cpp_gc_write_barrier((void*)({cache.Expr}));");
+                Emit(StoreValue(FieldAccess(cls, resultField, cache), $"({LayoutFieldType(cls, resultField)}){result}", release: true));
                 Push(StackKind.Ref, "Dn2CppType*", result);
                 return true;
             }, "managed generic-definition cache helper");
@@ -2525,8 +2530,9 @@ internal sealed partial class MethodCompiler : IEvalStack
     }
 
     /// <summary>Emits the initializer guard statement <paramref name="guard"/> unless
-    /// <see cref="_dominatingGuards"/> holds it. The text is the key: an initializer's
-    /// own wrapper symbol, or the rgctx slot whose value this activation never changes.</summary>
+    /// <see cref="_dominatingGuards"/> holds it.
+    /// The text is the key: an initializer's own wrapper symbol, or the rgctx slot
+    /// whose value this activation never changes.</summary>
     private void EmitCctorGuard(string guard)
     {
         if (_dominatingGuards.Contains(guard))
@@ -3619,6 +3625,27 @@ internal sealed partial class MethodCompiler : IEvalStack
                     Push(StackKind.Ref, ect, ExceptionFieldLValue(fld, exObj));
                     break;
                 }
+                if (cls.FullName == "System.Decimal")
+                {
+                    var decObj = Pop();
+                    string decVal = decObj.Kind == StackKind.Ptr
+                        ? $"(*(Dn2CppDecimal*)({decObj.Expr}))"
+                        : decObj.Kind == StackKind.Ref
+                            ? $"(*dn2cpp_boxed<Dn2CppDecimal>((Dn2CppObject*)({decObj.Expr})))"
+                            : decObj.Expr;
+                    if (fld.Name == "_flags") Push(StackKind.I4, "int32_t", $"({decVal})._flags");
+                    else if (fld.Name == "_hi32") Push(StackKind.I4, "int32_t", $"(int32_t)(({decVal})._hi32)");
+                    else if (fld.Name == "_mono_lo32") Push(StackKind.I4, "int32_t", $"(int32_t)(uint32_t)(({decVal})._lo64)");
+                    else if (fld.Name == "_mono_mid32") Push(StackKind.I4, "int32_t", $"(int32_t)(uint32_t)((({decVal})._lo64) >> 32)");
+                    else Push(StackKind.I8, "int64_t", $"(int64_t)(({decVal})._lo64)");
+                    break;
+                }
+                if (cls.FullName == "System.String" && fld.Name == "_firstChar" && !fld.IsStatic)
+                {
+                    var strObj = Pop();
+                    Push(StackKind.I4, "int32_t", $"(int32_t)((char16_t)dn2cpp_null_check({Cast(strObj, "Dn2CppString*")})->chars[0])");
+                    break;
+                }
                 NoteFieldOwnerLayout(cls);
                 var obj = Pop();
                 // A shared-layout member is declared with the owner's erased
@@ -3652,6 +3679,13 @@ internal sealed partial class MethodCompiler : IEvalStack
             {
                 var (cls, fld) = ResolveField(insn.Token, op);
                 if (TryTaskSchedulerIdStorage(fld, op) || TryThreadContextField(fld, op)) break;
+                if (cls.FullName == "System.String" && fld.Name == "_firstChar" && !fld.IsStatic)
+                {
+                    var strVal = Pop();
+                    var strObj = Pop();
+                    Emit($"((char16_t*)dn2cpp_null_check({Cast(strObj, "Dn2CppString*")})->chars)[0] = {Cast(strVal, "char16_t")};");
+                    break;
+                }
                 if (IsExceptionBaseField(cls))
                 {
                     var exVal = Pop();
@@ -3675,6 +3709,15 @@ internal sealed partial class MethodCompiler : IEvalStack
                 string storeType = LayoutFieldType(cls, fld);
                 bool refs = (fld.Type.ContainsGcReferences() || CoreIntrinsics.HoldsWeakSlot(fld)) && StoresReference(val);
                 bool release = refs && !obj.SlotAddr && obj.Kind != StackKind.Struct;
+                // The barrier comes first (dn2cpp_gc_write_barrier): the value is still
+                // in its temp, so a stop before the store finds it on the stack.
+                if (refs && obj.Kind != StackKind.Struct)
+                {
+                    string barrier = obj.Kind == StackKind.Ref
+                        ? "dn2cpp_gc_write_barrier"
+                        : "dn2cpp_gc_write_barrier_if_heap";
+                    Emit($"{barrier}((void*)({obj.Expr}));");
+                }
                 if (TryCopyFieldStore(cls, fld, obj, val, release))
                 {
                     if (obj.Kind == StackKind.Struct) break;
@@ -3690,13 +3733,6 @@ internal sealed partial class MethodCompiler : IEvalStack
                 }
                 else
                     Emit(StoreValue(FieldAccess(cls, fld, obj), Cast(val, storeType), release));
-                if (refs)
-                {
-                    string barrier = obj.Kind == StackKind.Ref
-                        ? "dn2cpp_gc_write_barrier"
-                        : "dn2cpp_gc_write_barrier_if_heap";
-                    Emit($"{barrier}((void*)({obj.Expr}));");
-                }
                 break;
             }
             case ILOpCode.Ldflda:
@@ -3861,9 +3897,9 @@ internal sealed partial class MethodCompiler : IEvalStack
                     destination = fld.CppStaticAccess;
                 }
                 bool release = fld.Type.ContainsGcReferences() && StoresReference(staticValue);
-                Emit(StoreValue(destination, Cast(staticValue, CppTypes.FieldOf(fld)), release));
                 if (fld.IsGcRootedThreadStatic && StoresReference(staticValue))
                     Emit($"dn2cpp_gc_write_barrier((void*)&({destination}));");
+                Emit(StoreValue(destination, Cast(staticValue, CppTypes.FieldOf(fld)), release));
                 break;
             }
 
@@ -3914,6 +3950,8 @@ internal sealed partial class MethodCompiler : IEvalStack
                 var val = Pop();
                 var p = Pop();
                 bool refs = t.ContainsGcReferences() && StoresReference(val);
+                if (refs)
+                    Emit($"dn2cpp_gc_write_barrier_if_heap((void*)({p.Expr}));");
                 // Concrete stores also write a Vector2/3 into float storage that
                 // need not be aligned for, or contain, an object of the vector type.
                 if (_c.ContainsVectorStorage(t) || CoreIntrinsics.IsConcreteVectorWrapper(_method)
@@ -3922,8 +3960,6 @@ internal sealed partial class MethodCompiler : IEvalStack
                 else if (IsNfiCppType(ct) || ct == "Dn2CppObject*")
                     Emit(StoreThrough(p, "Dn2CppObject*", IndirectRefStoreValue(p, val), refs));
                 else Emit(StoreThrough(p, mt, mt == ct ? Cast(val, ct) : $"({mt})({Cast(val, ct)})", refs));
-                if (refs)
-                    Emit($"dn2cpp_gc_write_barrier_if_heap((void*)({p.Expr}));");
                 break;
             }
 

@@ -83,7 +83,22 @@ constexpr size_t kDn2cppMaxPathBytes = 4096;
 // directory-enumeration PAL, which both use '\'); on POSIX only '/' is a
 // separator, unchanged. This is the natural completion of the Windows path
 // PAL that dn2cpp_path_get_full_path (GetFullPathNameW, below) already began.
-#if defined(_WIN32)
+//
+// The policy follows the CoreLib that was transpiled, not the C++ target. The PS
+// Vita and Switch run a transpile of the Windows CoreLib (emitted on a Windows host), whose
+// own Path members, Path.DirectorySeparatorChar ('\') and directory enumeration
+// compose paths with '\'. Splitting only on '/' there made
+// Path.GetFileName("saves\\slot0.sav") return the whole string. So the Vita takes
+// the Windows policy too, with its device root ("ux0:", "app0:/") in the place of
+// a drive. Linux, macOS and wasm keep the POSIX policy: they run the Unix CoreLib,
+// where '\' is an ordinary file-name character.
+#if defined(_WIN32) || defined(__vita__) || defined(__SWITCH__)
+#define DN2CPP_WINDOWS_PATH_SYNTAX 1
+#else
+#define DN2CPP_WINDOWS_PATH_SYNTAX 0
+#endif
+
+#if DN2CPP_WINDOWS_PATH_SYNTAX
 static constexpr char16_t kDn2CppDirSep = u'\\';
 static inline bool dn2cpp_is_dir_sep(char16_t c) { return c == u'/' || c == u'\\'; }
 static inline bool dn2cpp_is_dir_sep(char c) { return c == '/' || c == '\\'; }
@@ -111,26 +126,60 @@ static inline bool dn2cpp_is_drive_letter(char16_t c)
 }
 #endif
 
-int32_t dn2cpp_path_is_rooted(Dn2CppString* p)
+#if defined(__vita__) || defined(__SWITCH__)
+// Console device paths ("ux0:data/...", "app0:/...", "sdmc:/..."):
+// returns the length of "<device>:" (plus an optional following slash), or 0 if none.
+static int32_t dn2cpp_vita_device_prefix_len(const char16_t* s, int32_t len)
 {
-    if (p == nullptr || p->length == 0) return 0;
+    if (!s || len < 2) return 0;
+    for (int32_t i = 0; i < len; ++i)
+    {
+        char16_t c = s[i];
+        if (c == u'/' || c == u'\\') return 0;
+        if (c == u':')
+        {
+            if (i == 0) return 0;
+            return (i + 1 < len && (s[i + 1] == u'/' || s[i + 1] == u'\\')) ? (i + 2) : (i + 1);
+        }
+    }
+    return 0;
+}
+#endif
+
+// The root span the lexical ops never split, a simplified
+// PathInternal.GetRootLength (no UNC or "\\?\" forms): a leading separator, a
+// Windows drive qualifier, or a Vita device. A drive qualifier extends the root
+// past the leading-separator case: "C:\" is root-only, "C:\foo"'s root is "C:\",
+// and the drive-relative "C:foo" (no separator after the colon) roots at "C:".
+// A Vita device roots the same way ("ux0:/", "ux0:").
+static int32_t dn2cpp_path_root_len(const Dn2CppString* p)
+{
+    if (p->length == 0) return 0;
     if (dn2cpp_is_dir_sep(p->chars[0])) return 1;
 #if defined(_WIN32)
-    // A drive qualifier ("C:") also roots a Windows path (PathInternal.IsPathRooted).
-    if (p->length >= 2 && dn2cpp_is_drive_letter(p->chars[0]) && p->chars[1] == u':') return 1;
+    if (p->length >= 2 && dn2cpp_is_drive_letter(p->chars[0]) && p->chars[1] == u':')
+        return (p->length > 2 && dn2cpp_is_dir_sep(p->chars[2])) ? 3 : 2;
+#elif defined(__vita__) || defined(__SWITCH__)
+    return dn2cpp_vita_device_prefix_len(p->chars, p->length);
 #endif
     return 0;
 }
 
+// PathInternal.IsPathRooted: a leading separator, or a drive qualifier ("C:") on
+// Windows / a device ("ux0:") on the Vita.
+int32_t dn2cpp_path_is_rooted(Dn2CppString* p)
+{
+    if (p == nullptr) return 0;
+    return dn2cpp_path_root_len(p) > 0 ? 1 : 0;
+}
+
+// The file name starts after the last separator and never inside the root, as in
+// .NET's GetFileName: "C:foo" gives "foo" (and "ux0:foo" gives "foo" on the Vita).
 static int32_t dn2cpp_path_filename_start(const Dn2CppString* p)
 {
-    const int32_t start = dn2cpp_path_last_sep(p) + 1;
-#if defined(_WIN32)
-    // A drive designator remains part of the root even without a separator.
-    if (start == 0 && p->length >= 2 && dn2cpp_is_drive_letter(p->chars[0]) && p->chars[1] == u':')
-        return 2;
-#endif
-    return start;
+    int32_t start = dn2cpp_path_last_sep(p) + 1; // 0 when no separator
+    int32_t root = dn2cpp_path_root_len(p);
+    return start > root ? start : root;
 }
 
 Dn2CppString* dn2cpp_path_get_filename(Dn2CppString* p)
@@ -145,27 +194,21 @@ Dn2CppString* dn2cpp_path_get_directory_name(Dn2CppString* p)
     // Mirrors .NET GetDirectoryNameOffset: null for null/empty/root, else the
     // span up to (excluding) the last separator, trailing separators trimmed.
     if (p == nullptr || p->length == 0) return nullptr;
-    int32_t rootLen = dn2cpp_is_dir_sep(p->chars[0]) ? 1 : 0;
-#if defined(_WIN32)
-    // A drive qualifier ("C:", "C:\") extends the root span past the simple
-    // leading-separator case above (mirrors PathInternal.GetRootLength's
-    // drive-rooted branch, same letter+':' check as dn2cpp_path_is_rooted):
-    // "C:\" is root-only (-> null), "C:\foo"'s root is "C:\" (-> "C:\"), and
-    // the drive-relative "C:foo" (no separator after the colon) roots at "C:".
-    if (rootLen == 0 && p->length >= 2 && dn2cpp_is_drive_letter(p->chars[0]) && p->chars[1] == u':')
-        rootLen = (p->length > 2 && dn2cpp_is_dir_sep(p->chars[2])) ? 3 : 2;
-#endif
+    // A root-only path ("/", "C:\", "ux0:") has no directory name: null.
+    int32_t rootLen = dn2cpp_path_root_len(p);
     int32_t end = p->length;
     if (end <= rootLen) return nullptr;
     while (end > rootLen && !dn2cpp_is_dir_sep(p->chars[end - 1])) end--;
     while (end > rootLen && dn2cpp_is_dir_sep(p->chars[end - 1])) end--;
-#if defined(_WIN32)
+#if DN2CPP_WINDOWS_PATH_SYNTAX
     // Real .NET's GetDirectoryName runs the trimmed span through
     // PathInternal.NormalizeDirectorySeparators before returning it, which
     // substitutes the alternate separator ('/') for the primary one ('\') —
     // verified against the real-.NET oracle (Path.GetDirectoryName("/a/b/c.txt")
     // returns "\a\b", not "/a/b", in the console-io gate). POSIX has only one
     // separator, so this is a no-op there and the plain slice below is exact.
+    // The Vita normalizes too, as its Windows CoreLib does; its OS layer
+    // (GetFullPath below, the Win32 P/Invoke shim) turns '\' back into '/'.
     std::vector<char16_t> buf(p->chars, p->chars + end);
     for (char16_t& c : buf)
         if (c == u'/') c = kDn2CppDirSep;
@@ -420,6 +463,52 @@ Dn2CppString* dn2cpp_path_get_full_path(Dn2CppString* p)
     dn2cpp_path_check_resolvable(p);
     // Lexical normalization preserves managed code units; only the OS cwd is decoded.
     std::u16string combined;
+#if defined(__vita__) || defined(__SWITCH__)
+    int32_t devLen = dn2cpp_vita_device_prefix_len(p->chars, p->length);
+    if (devLen > 0 || p->chars[0] == u'/' || p->chars[0] == u'\\')
+    {
+        combined.assign(p->chars, p->length);
+    }
+    else
+    {
+        Dn2CppString* cwd = dn2cpp_env_get_current_directory();
+        combined.assign(cwd->chars, cwd->length);
+        if (!combined.empty() && combined.back() != u'/' && combined.back() != u':')
+            combined += u'/';
+        combined.append(p->chars, p->length);
+    }
+    for (char16_t& ch : combined)
+        if (ch == u'\\') ch = u'/';
+    std::u16string prefix = u"/";
+    size_t startIdx = 0;
+    int32_t combDev = dn2cpp_vita_device_prefix_len(combined.data(), static_cast<int32_t>(combined.size()));
+    if (combDev > 0)
+    {
+        prefix = combined.substr(0, static_cast<size_t>(combDev));
+        startIdx = static_cast<size_t>(combDev);
+    }
+    bool endsSep = combined.size() > startIdx && combined.back() == u'/';
+    std::vector<std::u16string> stack;
+    for (size_t i = startIdx; i < combined.size();)
+    {
+        if (combined[i] == u'/') { i++; continue; }
+        size_t j = i;
+        while (j < combined.size() && combined[j] != u'/') j++;
+        std::u16string seg = combined.substr(i, j - i);
+        if (seg == u".") { /* skip */ }
+        else if (seg == u"..") { if (!stack.empty()) stack.pop_back(); }
+        else stack.push_back(seg);
+        i = j;
+    }
+    std::u16string out = prefix;
+    for (size_t k = 0; k < stack.size(); k++)
+    {
+        if (k) out += u'/';
+        out += stack[k];
+    }
+    if (endsSep && !stack.empty()) out += u'/';
+    return dn2cpp_string_from_chars(out.data(), dn2cpp_string_checked_length(static_cast<int64_t>(out.size())));
+#else
     if (p->chars[0] == u'/')
     {
         combined.assign(p->chars, p->length);
@@ -454,6 +543,7 @@ Dn2CppString* dn2cpp_path_get_full_path(Dn2CppString* p)
     }
     if (endsSep && !stack.empty()) out += u'/';
     return dn2cpp_string_from_chars(out.data(), dn2cpp_string_checked_length(static_cast<int64_t>(out.size())));
+#endif
 }
 #endif // _WIN32
 
@@ -636,9 +726,20 @@ void dn2cpp_file_delete(Dn2CppString* path)
     }
 }
 
+#if defined(__vita__)
+int dn2cpp_pal_write_file(const char* path, const void* data, size_t count);
+int dn2cpp_pal_read_file(const char* path, std::string& out);
+#endif
+
 // Slurp the whole file into `out`.
 static void dn2cpp_file_read_all(Dn2CppString* path, std::string& out)
 {
+#if defined(__vita__)
+    std::string utf8 = dn2cpp_path_to_utf8(path, "path");
+    int err = dn2cpp_pal_read_file(utf8.c_str(), out);
+    if (err != 0) dn2cpp_file_throw_open_failure(err, path);
+    return;
+#endif
     // A read-only open of a directory succeeds on POSIX; .NET refuses it.
     if (dn2cpp_file_path_kind(path) == DN2CPP_PAL_PATH_DIR)
         dn2cpp_throw_sr1(&dn2cpp_unauthorized_access_exception_type,
@@ -728,6 +829,46 @@ static void dn2cpp_file_write_and_close(Dn2CppFile& fp, Dn2CppString* path, cons
 void dn2cpp_file_write_all_text(Dn2CppString* path, Dn2CppString* contents)
 {
     dn2cpp_file_open_path(path);
+#if defined(__vita__)
+    {
+        // .NET: UTF-8, no BOM. null contents writes an empty file.
+        // Single-pass ASCII fast path avoids scanning large save payloads twice.
+        std::string utf8;
+        if (contents != nullptr && contents->length > 0)
+        {
+            const int32_t len = contents->length;
+            utf8.resize(static_cast<size_t>(len));
+            bool allAscii = true;
+            for (int32_t i = 0; i < len; ++i)
+            {
+                char16_t ch = contents->chars[i];
+                if (ch >= 0x80)
+                {
+                    allAscii = false;
+                    break;
+                }
+                utf8[static_cast<size_t>(i)] = static_cast<char>(ch);
+            }
+            if (!allAscii)
+            {
+                int32_t n = dn2cpp_string_to_utf8(contents, nullptr, 0);
+                if (n > 0)
+                {
+                    utf8.resize(static_cast<size_t>(n));
+                    dn2cpp_string_to_utf8(contents, utf8.data(), n);
+                }
+                else
+                {
+                    utf8.clear();
+                }
+            }
+        }
+        std::string utf8Path = dn2cpp_path_to_utf8(path, "path");
+        int err = dn2cpp_pal_write_file(utf8Path.c_str(), utf8.data(), utf8.size());
+        if (err != 0) dn2cpp_file_throw_open_failure(err, path);
+        return;
+    }
+#endif
     Dn2CppFile fp = dn2cpp_file_open_write(path);
     // .NET: UTF-8, no BOM. null contents writes an empty file.
     std::string utf8;
@@ -748,6 +889,12 @@ void dn2cpp_file_write_all_bytes(Dn2CppString* path, Dn2CppArrayN* bytes)
     // .NET checks the bytes before the path.
     if (bytes == nullptr) dn2cpp_throw_argument_null_param("bytes");
     dn2cpp_file_open_path(path);
+#if defined(__vita__)
+    std::string utf8Path = dn2cpp_path_to_utf8(path, "path");
+    int err = dn2cpp_pal_write_file(utf8Path.c_str(), bytes->data, static_cast<size_t>(bytes->length));
+    if (err != 0) dn2cpp_file_throw_open_failure(err, path);
+    return;
+#endif
     Dn2CppFile fp = dn2cpp_file_open_write(path);
     dn2cpp_file_write_and_close(fp, path, bytes->data, static_cast<size_t>(bytes->length));
 }

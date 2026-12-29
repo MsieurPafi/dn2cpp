@@ -282,10 +282,10 @@ internal sealed partial class MethodCompiler
                 _c.NoteArrayElementType(strElem);
                 string arr = NewTemp("Dn2CppArrayRef*");
                 Emit($"{arr} = dn2cpp_newarr_ref_t({members.Count}, {PreciseArrayTypeInfoExpr(strElem)});");
-                for (int i = 0; i < members.Count; i++)
-                    Emit($"{arr}->data[{i}] = (Dn2CppObject*){_literals.GetOrAdd(members[i].name)};");
                 if (members.Count > 0)
                     Emit($"dn2cpp_gc_write_barrier((void*)({arr}));");
+                for (int i = 0; i < members.Count; i++)
+                    Emit($"{arr}->data[{i}] = (Dn2CppObject*){_literals.GetOrAdd(members[i].name)};");
                 Push(StackKind.Ref, "Dn2CppArrayRef*", arr);
                 _stack[^1] = _stack[^1] with { StaticType = TypeDesc.MakeSZArray(strElem) };
                 return;
@@ -795,9 +795,9 @@ internal sealed partial class MethodCompiler
                 Emit(sm.IsValueType
                     ? $"{{ {smCpp}* __sm = ({smCpp}*)({smRef.Expr}); " +
                       $"if (__sm->{builderField.CppName}.boxed == nullptr) {{ " +
-                      $"{smCpp}* __h = ({smCpp}*)dn2cpp_alloc(sizeof({smCpp})); *__h = *__sm; " +
-                      $"__h->{builderField.CppName}.boxed = __h; " +
-                      "dn2cpp_gc_write_barrier((void*)__h); __sm = __h; } " +
+                      $"{smCpp}* __h = ({smCpp}*)dn2cpp_alloc(sizeof({smCpp})); " +
+                      "dn2cpp_gc_write_barrier((void*)__h); *__h = *__sm; " +
+                      $"__h->{builderField.CppName}.boxed = __h; __sm = __h; }} " +
                       $"{resume} }}"
                     : $"{{ {smCpp}* __sm = {StateMachinePtr(sm, smRef)}; {resume} }}");
                 return;
@@ -851,10 +851,10 @@ internal sealed partial class MethodCompiler
         string act = action.CppStructName;
         string build = $"{act}* __act = ({act}*)dn2cpp_alloc(sizeof({act})); "
              + $"((Dn2CppObject*)__act)->type = &{action.CppTypeInfoName}; "
+             + "dn2cpp_gc_write_barrier((void*)__act); "
              + $"__act->f_target = (Dn2CppObject*){state}; "
              + $"__act->f_method = (void*){function}; "
-             + $"__act->f_prev = nullptr; "
-             + "dn2cpp_gc_write_barrier((void*)__act); ";
+             + $"__act->f_prev = nullptr; ";
         // An interface-typed awaiter (a GetAwaiter whose declared return type is
         // an awaiter interface) only declares the registration method — on
         // itself or an inherited INotifyCompletion — so dispatch it through

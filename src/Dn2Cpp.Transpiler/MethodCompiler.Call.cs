@@ -421,6 +421,9 @@ internal sealed partial class MethodCompiler
         if (cc.Rva == 0 && Compilation.IsFrameworkEventSourceProvider(owner))
             return call;
         NoteCctorEnsure(cc);
+        string guard = $"{cc.CppName}__ensure();";
+        if (_dominatingGuards.Contains(guard))
+            return call;
         return $"({cc.CppName}__ensure(), {call})";
     }
 
@@ -456,6 +459,7 @@ internal sealed partial class MethodCompiler
         _callIsVirtual = isCallvirt;
         if (_unsupportedAlignedEdges is not null && TryEmitUnsupportedAlignedEdge(insn)) return;
         var handle = SRME.EntityHandle(insn.Token);
+        if (_monoFloat) NarrowFloatArguments(handle);
         TaintCanonicalVectorOperation(handle, includeFixed: true);
         if (_constrained?.Class is { } vectorReceiver) TaintCanonicalVectorOwner(vectorReceiver);
         PrepareCallOwner(handle);

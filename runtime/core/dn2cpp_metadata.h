@@ -105,6 +105,8 @@ const void* dn2cpp_metadata_at(const void* table, Dn2CppMetadataKind kind, std::
 std::size_t dn2cpp_metadata_scan_stride(const void* table, Dn2CppMetadataKind kind, std::size_t nativeStride);
 const void* dn2cpp_metadata_scan_next(const void* row, std::size_t stride);
 bool dn2cpp_metadata_is_image_method(const void* handle);
+// Fast peek of a method record's name (field 0) and vtableSlot (field 6) without decoding all 40 fields.
+void dn2cpp_metadata_method_name_vtable(const void* handle, const char*& outName, int32_t& outVtableSlot);
 
 inline bool dn2cpp_metadata_is_method_delta(const void* data)
 {

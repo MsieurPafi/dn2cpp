@@ -2281,6 +2281,7 @@ internal sealed partial class CppEmitter
             // Only the primary TU is revisited, by the catalogs after the loop.
             var primary = _unit;
             var block = new StringBuilder();
+            _e.BeginChunkedMetadataPointers();
             foreach (var cls in _e.TopoOrder())
             {
                 if (cls.IsEnum)
@@ -2296,7 +2297,10 @@ internal sealed partial class CppEmitter
                 block.Clear();
                 int destination = _o.NextMetadataUnit;
                 if (_unit.Number != destination)
+                {
+                    _e.FlushChunkMetadataPointers(_o);
                     _unit = new MetadataUnit(destination);
+                }
                 _sb = block;
                 _e.BeginMetadataBlock(_c.UsesNativeReflectionMetadata(cls));
                 string vtable = RenderVtable(cls);
@@ -2308,6 +2312,7 @@ internal sealed partial class CppEmitter
                 if (block.Length > 0)
                     _o.AppendMetadata(block.ToString());
             }
+            _e.EndChunkedMetadataPointers(_o);
 
             _sb = _o.Data;
             _unit = primary;
@@ -3747,7 +3752,7 @@ internal sealed partial class CppEmitter
                     entries.Add($"(const void*)&{SlotEntry(m, m)}");
                     continue;
                 }
-                if (_c.ReflectionInvokeUsed && m is not null
+                if (_c.ReflectionInvokeUsed && !_c.TrimsReflection && m is not null
                     && !_e.SkipsCanonicalMetadata(m.DeclaringClass)
                     && _e.TypeInfoSymbolDefined(m.DeclaringClass.CppTypeInfoName))
                     targets.Add((physical, m));
@@ -4060,8 +4065,8 @@ internal sealed partial class CppEmitter
                     _itfPools[slotsInit] = tn;
                     slotSyms[itf] = tn;
                 }
-                if ((patchBase || _c.ReflectionInvokeUsed || _c.ReadsDelegateMethod || _c.NeedsReflectionDelegateBind)
-                    && targets.Count > 0)
+                if (targets.Count > 0 && (patchBase || !_c.TrimsReflection
+                        && (_c.ReflectionInvokeUsed || _c.ReadsDelegateMethod || _c.NeedsReflectionDelegateBind)))
                 {
                     string targetSymbol = $"itfmethods_{cls.CppName}_{itf.CppName}";
                     _sb.AppendLine($"static const Dn2CppInterfaceMethodTarget {targetSymbol}[] = {{ {string.Join(", ", targets)} }};");
@@ -4572,6 +4577,9 @@ internal sealed partial class CppEmitter
                         value = $"val == nullptr ? {empty} : {payload}";
                     }
                     bool refs = f.Type.ContainsGcReferences();
+                    string setBarrier = !refs || directSlot is not null ? ""
+                        : f.IsStatic ? (f.IsGcRootedThreadStatic ? $"dn2cpp_gc_write_barrier((void*)&({access})); " : "")
+                        : "dn2cpp_gc_write_barrier((void*)o); ";
                     string setBody;
                     if (directSlot is not null)
                     {
@@ -4581,19 +4589,7 @@ internal sealed partial class CppEmitter
                         setBody = $"decltype({cls.CppStructName}::{f.CppName}) v = {value}; {copy}({directSlot}, &v, sizeof(v));";
                     }
                     else
-                        setBody = ensure + MethodCompiler.StoreValue(access, value, refs);
-                    if (refs && directSlot is null)
-                    {
-                        if (f.IsStatic)
-                        {
-                            if (f.IsGcRootedThreadStatic)
-                                setBody += $" dn2cpp_gc_write_barrier((void*)&({access}));";
-                        }
-                        else
-                        {
-                            setBody += " dn2cpp_gc_write_barrier((void*)o);";
-                        }
-                    }
+                        setBody = ensure + setBarrier + MethodCompiler.StoreValue(access, value, refs);
                     // The type stays uninitialized, so this refusal names no call: a
                     // SetValue that runs the getter to initialize the type reports it.
                     if (uninitialized is not null)

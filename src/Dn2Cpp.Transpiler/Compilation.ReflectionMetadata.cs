@@ -136,7 +136,7 @@ internal sealed partial class Compilation
                 selected = choice;
             }
             _reflectionDefinitionFormats[name] = !CompressMetadata
-                || (selected ?? (attributed || _nativeReflectionDefinitions.Contains(name)));
+                || (selected ?? (attributed || (!TrimsReflection && _nativeReflectionDefinitions.Contains(name))));
         }
         _reflectionDefinitionsPrepared = true;
     }
@@ -211,7 +211,7 @@ internal sealed partial class Compilation
         string identity = MetadataStorageIdentity(type);
         bool? selected = ReflectionMetadataOverride(MetadataTypeName(type), MetadataAssemblyName(type), identity);
         return !CompressMetadata || (selected ?? (HasUncompressedMetadata(type)
-            || _nativeReflectionMetadata.Contains(identity)));
+            || (!TrimsReflection && _nativeReflectionMetadata.Contains(identity))));
     }
 
     internal bool UsesNativeReflectionMetadata(string definitionName)

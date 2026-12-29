@@ -163,12 +163,12 @@ internal sealed partial class MethodCompiler
                         inner = Cast(a, "Dn2CppObject*");
                 }
                 string recv = Cast(Pop(), "Dn2CppExceptionObject*");
+                if (message != "nullptr" || inner != "nullptr")
+                    Emit($"dn2cpp_gc_write_barrier((void*)({recv}));");
                 if (message != "nullptr")
                     Emit($"dn2cpp_store_release(&{recv}->message, {message});");
                 if (inner != "nullptr")
                     Emit($"dn2cpp_store_release(&{recv}->inner, {inner});");
-                if (message != "nullptr" || inner != "nullptr")
-                    Emit($"dn2cpp_gc_write_barrier((void*)({recv}));");
                 return true;
             }
             // System.Exception.set_HResult: store the int32 onto the hresult slot of
@@ -383,6 +383,13 @@ internal sealed partial class MethodCompiler
                     _c.ReachExceptionSource();
                 Push(StackKind.Ref, "Dn2CppString*",
                     $"{fn}((Dn2CppObject*)({o.Expr}))");
+                return true;
+            }
+            case ("System.Exception", "get_TargetSite") when sig.ParameterTypes.Length == 0:
+            {
+                var o = Pop();
+                if (!o.NonNull) Emit($"(void)dn2cpp_null_check((Dn2CppObject*)({o.Expr}));");
+                Push(StackKind.Ref, "Dn2CppObject*", "((Dn2CppObject*)nullptr)", sig.ReturnType);
                 return true;
             }
             // System.Exception.GetType (and any derived exception's GetType, which
@@ -1339,8 +1346,10 @@ internal sealed partial class MethodCompiler
                 Comp.NoteArrayElementType(cultElem); // emit ti_arr_CultureInfo (no IL newarr notes it)
                 string arr = NewTemp("Dn2CppArrayRef*");
                 Emit($"{arr} = dn2cpp_newarr_ref_t(1, {PreciseArrayTypeInfoExpr(cultElem)});");
-                Emit($"{arr}->data[0] = dn2cpp_nfi_wrap(dn2cpp_nfi_invariant(), DN2CPP_NFI_KIND_CULTURE);");
+                string cultT = NewTemp("Dn2CppObject*");
+                Emit($"{cultT} = dn2cpp_nfi_wrap(dn2cpp_nfi_invariant(), DN2CPP_NFI_KIND_CULTURE);");
                 Emit($"dn2cpp_gc_write_barrier((void*)({arr}));");
+                Emit($"{arr}->data[0] = {cultT};");
                 Push(StackKind.Ref, "Dn2CppArrayRef*", arr, TypeDesc.MakeSZArray(cultElem));
                 return true;
             }
@@ -1893,6 +1902,21 @@ internal sealed partial class MethodCompiler
             case ("System.Char", "GetHashCode") when sig.ParameterTypes.Length == 0:
                 Push(StackKind.I4, "int32_t", $"dn2cpp_char_hash({ReadCharReceiver(Pop())})");
                 return true;
+            case ("System.Byte", "Equals")
+                    when sig.ParameterTypes is [{ Kind: TypeKind.Primitive, Primitive: PrimitiveTypeCode.Byte }]:
+            case ("System.SByte", "Equals")
+                    when sig.ParameterTypes is [{ Kind: TypeKind.Primitive, Primitive: PrimitiveTypeCode.SByte }]:
+            case ("System.Int16", "Equals")
+                    when sig.ParameterTypes is [{ Kind: TypeKind.Primitive, Primitive: PrimitiveTypeCode.Int16 }]:
+            case ("System.UInt16", "Equals")
+                    when sig.ParameterTypes is [{ Kind: TypeKind.Primitive, Primitive: PrimitiveTypeCode.UInt16 }]:
+            {
+                string subTy = SubWordCppType(declType);
+                string other = NewTemp(subTy);
+                Emit($"{other} = ({subTy})({Cast(Pop(), "int32_t")});");
+                Push(StackKind.I4, "int32_t", $"(({DerefReceiver(subTy)}) == ({other}) ? 1 : 0)");
+                return true;
+            }
             // int.GetHashCode: real .NET returns `this` (the value itself).
             case ("System.Int32", "GetHashCode") when sig.ParameterTypes.Length == 0:
                 Push(StackKind.I4, "int32_t", $"({DerefReceiver("int32_t")})");

@@ -495,7 +495,16 @@ else()
         else()
             set(_dn2cpp_gc_root "${DN2CPP_ROOT}/third_party/bdwgc")
         endif()
-        add_library(dn2cpp_gc STATIC "${_dn2cpp_gc_root}/extra/gc.c")
+        # An embedder may build the collector from its own translation unit around
+        # extra/gc.c (for code that needs bdwgc's internals); it gets this target's
+        # configuration and the collector's root on its include path.
+        set(DN2CPP_GC_SOURCE "" CACHE FILEPATH "C file to build dn2cpp_gc from instead of extra/gc.c")
+        if(DN2CPP_GC_SOURCE)
+            add_library(dn2cpp_gc STATIC "${DN2CPP_GC_SOURCE}")
+            target_include_directories(dn2cpp_gc PRIVATE "${_dn2cpp_gc_root}")
+        else()
+            add_library(dn2cpp_gc STATIC "${_dn2cpp_gc_root}/extra/gc.c")
+        endif()
         if(EMSCRIPTEN)
             # No GC_THREADS — the wasm build is single-threaded; upstream's
             # EMSCRIPTEN arm #errors under it, the Unity fork's does not, but

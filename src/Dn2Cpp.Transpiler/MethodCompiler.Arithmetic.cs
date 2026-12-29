@@ -195,7 +195,7 @@ internal sealed partial class MethodCompiler
     /// floats as unordered-or; otherwise the comparison is ordered. Equality
     /// keeps the ordinary IEEE NaN behavior.</item>
     /// </list></summary>
-    private static string CompareCond(StackEntry a, StackEntry b, string op, bool unsigned)
+    private string CompareCond(StackEntry a, StackEntry b, string op, bool unsigned)
     {
         if (a.Kind == StackKind.Ref || b.Kind == StackKind.Ref)
         {
@@ -762,11 +762,11 @@ internal sealed partial class MethodCompiler
             ArrRep.Ref => StoreValue($"{arrT}->data[{i}]", $"(Dn2CppObject*)({vt})", StoresReference(value)),
             _ => StoreValue($"(({st}*){arrT}->data)[{i}]", $"({st})({vt})", refs && StoresReference(value)),
         };
-        Emit($"for ({i} = {startT}; {i} < {startT} + {countT}; {i}++) {{ {store} }}");
-        // Dirtying the array dirties every slot the loop wrote; an empty range
-        // costs one no-op call.
+        // Dirtying the array (first, see dn2cpp_gc_write_barrier) covers every slot
+        // the loop writes; an empty range costs one no-op call.
         if (refs)
             Emit($"dn2cpp_gc_write_barrier((void*){arrT});");
+        Emit($"for ({i} = {startT}; {i} < {startT} + {countT}; {i}++) {{ {store} }}");
     }
 
     // ---- element ordering: Array.Sort / Array.BinarySearch / MemoryExtensions.Sort ----
@@ -1463,9 +1463,9 @@ internal sealed partial class MethodCompiler
                 bool refs = elem.ContainsGcReferences();
                 string store = StoreValue($"(({storage}*){sp}->f__reference)[{i}]", $"({storage})({vt})",
                     refs && StoresReference(value));
-                Emit($"for ({i} = 0; {i} < {sp}->f__length; {i}++) {store}");
                 if (refs)
                     Emit($"dn2cpp_gc_write_barrier_if_heap((void*)({sp}->f__reference));");
+                Emit($"for ({i} = 0; {i} < {sp}->f__length; {i}++) {store}");
                 return true;
             }
             case "CopyTo":
@@ -1504,6 +1504,8 @@ internal sealed partial class MethodCompiler
                 };
                 string bt = NewTemp(elemSt + "*");
                 // Compute the base (the N path bounds-checks index 0) only when non-empty.
+                if (!mayUseRawMd && elem.ContainsGcReferences())
+                    Emit($"dn2cpp_gc_write_barrier((void*)({arr.Expr}));");
                 Emit($"if ({lenT} > 0) {{");
                 Emit($"    {bt} = {baseExpr};");
                 if (mayUseRawMd)
@@ -1511,8 +1513,6 @@ internal sealed partial class MethodCompiler
                 else
                     Emit($"    for ({i} = 0; {i} < {lenT}; {i}++) {bt}[{i}] = (({elemSt}*){sp}->f__reference)[{i}];");
                 Emit("}");
-                if (!mayUseRawMd && elem.ContainsGcReferences())
-                    Emit($"dn2cpp_gc_write_barrier((void*)({arr.Expr}));");
                 _stack.Add(arr);
                 return true;
             }
@@ -1813,10 +1813,11 @@ internal sealed partial class MethodCompiler
             return;
         }
 
-        // Capture the checked slot once so the barrier dirties that same address.
+        // Evaluate the checked address once and dirty the slot before publishing references.
         string slot = NewTemp("void*");
-        Emit($"dn2cpp_store_release(({storageType}*)({slot} = {address}), {rhs});");
+        Emit($"{slot} = (void*)({address});");
         Emit($"dn2cpp_gc_write_barrier({slot});");
+        Emit($"dn2cpp_store_release(({storageType}*){slot}, {rhs});");
     }
 
     private void EmitLdelema(TypeDesc element, int token, string? expectedElement = null, bool addressCall = false)
@@ -1867,8 +1868,8 @@ internal sealed partial class MethodCompiler
     {
         var idx = Pop();
         var arr = Pop();
-        if (!_method.SkipBoundsChecks)
-            Emit($"dn2cpp_bounds_check((Dn2CppArray*)({arr.Expr}), {idx.Expr});");
+        // Push materializes immediately into a temp, and ElemAddr performs the
+        // single bounds check when bounds checks are enabled.
         Push(kind, stackType, $"({stackType})(*({memType}*){ElemAddr(arr, idx, memType)})");
     }
 
@@ -1995,9 +1996,9 @@ internal sealed partial class MethodCompiler
     {
         var val = Pop();
         var p = Pop();
-        Emit(StoreThrough(p, "Dn2CppObject*", IndirectRefStoreValue(p, val), StoresReference(val)));
         if (StoresReference(val))
             Emit($"dn2cpp_gc_write_barrier_if_heap((void*)({p.Expr}));");
+        Emit(StoreThrough(p, "Dn2CppObject*", IndirectRefStoreValue(p, val), StoresReference(val)));
     }
 
     /// <summary>The canonical <c>f_method</c> spelling of one delegate position: a
@@ -2292,9 +2293,9 @@ internal sealed partial class MethodCompiler
                     Emit($"dn2cpp_volatile_write_r8((double*)({p}), (double)({v}));"); return;
             }
         }
-        Emit($"__atomic_store_n((Dn2CppObject**)({p}), {IndirectRefStoreValue(loc, value)}, __ATOMIC_SEQ_CST);");
         if (StoresReference(value))
             Emit($"dn2cpp_gc_write_barrier_if_heap((void*)({p}));");
+        Emit($"__atomic_store_n((Dn2CppObject**)({p}), {IndirectRefStoreValue(loc, value)}, __ATOMIC_SEQ_CST);");
     }
 
     private void CondBranch(Instruction insn, string op, bool unsigned)
@@ -2312,7 +2313,61 @@ internal sealed partial class MethodCompiler
         _ => "uint32_t",
     };
 
-    private static (StackKind, string) Promote(StackEntry a, StackEntry b)
+    /// <summary><see cref="FloatSemantics.Mono"/>: a float32 parameter receives its
+    /// argument rounded to float32, whichever lowering (a call, an intrinsic, an
+    /// intercept) consumes it. The declared signature decides, so a parameter typed
+    /// by a type variable is left to <see cref="PopArgs"/>' coercion.</summary>
+    private void NarrowFloatArguments(EntityHandle handle)
+    {
+        while (handle.Kind == HandleKind.MethodSpecification)
+            handle = _reader.GetMethodSpecification((MethodSpecificationHandle)handle).Method;
+        MethodSignature<bool> sig;
+        if (handle.Kind == HandleKind.MethodDefinition)
+            sig = _reader.GetMethodDefinition((MethodDefinitionHandle)handle).DecodeSignature(SingleParameterProvider.Instance, null);
+        else if (handle.Kind == HandleKind.MemberReference
+            && _reader.GetMemberReference((MemberReferenceHandle)handle) is { } mr
+            && mr.GetKind() == MemberReferenceKind.Method)
+            sig = mr.DecodeMethodSignature(SingleParameterProvider.Instance, null);
+        else
+            return;
+        if (sig.Header.CallingConvention == SignatureCallingConvention.VarArgs)
+            return;
+        var ps = sig.ParameterTypes;
+        int first = _stack.Count - ps.Length;
+        if (first < 0)
+            return;
+        for (int i = 0; i < ps.Length; i++)
+        {
+            var e = _stack[first + i];
+            if (!ps[i] || e.Kind != StackKind.R8 || e.CppType == "float")
+                continue;
+            string t = NewTemp("float");
+            Emit($"{t} = (float)({e.Expr});");
+            _stack[first + i] = e with { Expr = t, CppType = "float", SpilledSingle = false };
+        }
+    }
+
+    /// <summary>Decodes a signature to "is this exactly float32" per type.</summary>
+    private sealed class SingleParameterProvider : ISignatureTypeProvider<bool, object?>
+    {
+        public static readonly SingleParameterProvider Instance = new();
+        public bool GetPrimitiveType(PrimitiveTypeCode typeCode) => typeCode == PrimitiveTypeCode.Single;
+        public bool GetTypeFromDefinition(MetadataReader reader, TypeDefinitionHandle handle, byte rawTypeKind) => false;
+        public bool GetTypeFromReference(MetadataReader reader, TypeReferenceHandle handle, byte rawTypeKind) => false;
+        public bool GetTypeFromSpecification(MetadataReader reader, object? genericContext, TypeSpecificationHandle handle, byte rawTypeKind) => false;
+        public bool GetSZArrayType(bool elementType) => false;
+        public bool GetArrayType(bool elementType, ArrayShape shape) => false;
+        public bool GetByReferenceType(bool elementType) => false;
+        public bool GetPointerType(bool elementType) => false;
+        public bool GetGenericInstantiation(bool genericType, System.Collections.Immutable.ImmutableArray<bool> typeArguments) => false;
+        public bool GetGenericTypeParameter(object? genericContext, int index) => false;
+        public bool GetGenericMethodParameter(object? genericContext, int index) => false;
+        public bool GetFunctionPointerType(MethodSignature<bool> signature) => false;
+        public bool GetModifiedType(bool modifier, bool unmodifiedType, bool isRequired) => unmodifiedType;
+        public bool GetPinnedType(bool elementType) => false;
+    }
+
+    private (StackKind, string) Promote(StackEntry a, StackEntry b)
     {
         if (a.Kind == StackKind.Struct || b.Kind == StackKind.Struct)
             throw new NotSupportedException("Arithmetic on struct stack entries is not supported");
@@ -2325,7 +2380,7 @@ internal sealed partial class MethodCompiler
         if (a.Kind == StackKind.Ptr || b.Kind == StackKind.Ptr)
             return (StackKind.I8, "uintptr_t");
         if (a.Kind == StackKind.R8 || b.Kind == StackKind.R8)
-            return (StackKind.R8, a.IsSinglePrecision && b.IsSinglePrecision ? "float" : "double");
+            return (StackKind.R8, a.IsSinglePrecision && b.IsSinglePrecision && !_monoFloat ? "float" : "double");
         if ((a.Kind == StackKind.I8 && !a.IsNativeWidth)
             || (b.Kind == StackKind.I8 && !b.IsNativeWidth))
             return (StackKind.I8, "int64_t");

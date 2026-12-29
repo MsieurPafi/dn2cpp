@@ -235,12 +235,12 @@ internal sealed partial class MethodCompiler
                 string value = st == "Dn2CppObject*" ? IndirectRefStoreValue(dest, val) : Cast(val, st);
                 bool refs = ga[0].ContainsGcReferences();
                 bool release = refs && !dest.SlotAddr && StoresReference(val);
+                if (refs)
+                    Emit($"dn2cpp_gc_write_barrier_if_heap((void*)({dest.Expr}));");
                 if (name == "Write" && CppTypes.KindOf(ga[0]) == StackKind.Ref)
                     Emit(StoreThrough(dest, st, value, release));
                 else
                     CopyToAddress(st, dest.Expr, value, release);
-                if (refs)
-                    Emit($"dn2cpp_gc_write_barrier_if_heap((void*)({dest.Expr}));");
                 return true;
             }
             case "Copy": // Copy<T>(void* dest, ref T src) / Copy<T>(ref T dest, void* src)
@@ -254,8 +254,8 @@ internal sealed partial class MethodCompiler
                 {
                     string load = IndirectRefValue(src, "Dn2CppObject*");
                     var value = new StackEntry(load, StackKind.Ref, "Dn2CppObject*");
-                    Emit(StoreThrough(dest, "Dn2CppObject*", IndirectRefStoreValue(dest, value), release: true));
                     Emit($"dn2cpp_gc_write_barrier_if_heap((void*)({dest.Expr}));");
+                    Emit(StoreThrough(dest, "Dn2CppObject*", IndirectRefStoreValue(dest, value), release: true));
                     return true;
                 }
                 string copy = ga[0].ContainsGcReferences() ? "dn2cpp_gc_memmove_refs" : "std::memcpy";

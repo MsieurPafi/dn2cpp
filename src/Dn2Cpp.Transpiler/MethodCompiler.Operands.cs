@@ -937,9 +937,9 @@ internal sealed partial class MethodCompiler
                 elems[i] = Cast(Pop(), "Dn2CppObject*");
             string arr = NewTemp("Dn2CppArrayRef*");
             Emit($"{arr} = dn2cpp_newarr_ref({n});");
+            Emit($"dn2cpp_gc_write_barrier((void*)({arr}));");
             for (int i = 0; i < n; i++)
                 Emit($"{arr}->data[{i}] = {elems[i]};");
-            Emit($"dn2cpp_gc_write_barrier((void*)({arr}));");
             return arr;
         }
         throw new NotSupportedException(

@@ -15,6 +15,8 @@ internal sealed partial class MethodCompiler
     {
         if (TryEmitIntrinsic(declType, name, sig))
             return;
+        if (TryEmitMonoCompatIntrinsic(declType, name, sig))
+            return;
         throw new NotSupportedException(
             $"{Method.DeclaringClass.FullName}.{Method.Name}: call to "
             + (adoptedFrom is not { } af
@@ -32,6 +34,99 @@ internal sealed partial class MethodCompiler
     /// above. A miss is against an OVERLOAD, never a method — these intercepts are routed
     /// by name and matched on the signature — so a message naming only the method would
     /// read as a claim about a method dn2cpp DOES map.</summary>
+    private bool TryEmitMonoCompatIntrinsic(string declType, string name, MethodSignature<TypeDesc> sig)
+    {
+        int argc = sig.ParameterTypes.Length;
+        bool isInst = sig.Header.IsInstance;
+
+        if (declType == "System.Threading.Thread" && name == "get_CurrentCulture" && argc == 0)
+        {
+            if (isInst) Pop();
+            Push(StackKind.Ref, "const Dn2CppNumberFormatInfo*", "dn2cpp_culture_current()");
+            return true;
+        }
+        if (declType == "System.Threading.Thread" && name == "set_CurrentCulture" && argc == 1)
+        {
+            var c = Pop();
+            if (isInst) Pop();
+            Emit($"dn2cpp_culture_set_current((const Dn2CppNumberFormatInfo*)({c.Expr}));");
+            return true;
+        }
+        if (declType == "System.Threading.Thread" && name == "get_CurrentUICulture" && argc == 0)
+        {
+            if (isInst) Pop();
+            Push(StackKind.Ref, "const Dn2CppNumberFormatInfo*", "dn2cpp_culture_current_ui()");
+            return true;
+        }
+        if (declType == "System.Threading.Thread" && name == "set_CurrentUICulture" && argc == 1)
+        {
+            var c = Pop();
+            if (isInst) Pop();
+            Emit($"dn2cpp_culture_set_current_ui((const Dn2CppNumberFormatInfo*)({c.Expr}));");
+            return true;
+        }
+        if (declType == "System.Random" && name == "GenerateSeed" && argc == 0)
+        {
+            if (isInst) Pop();
+            Push(StackKind.I4, "int32_t",
+                "(int32_t)(std::chrono::steady_clock::now().time_since_epoch().count() ^ 0x5bd1e995)");
+            return true;
+        }
+        if (declType == "System.Exception" && name == "Init" && argc == 0)
+        {
+            if (isInst) Pop();
+            return true;
+        }
+        if (declType == "System.SpanHelpers" && name == "SequenceEqual" && argc == 3)
+        {
+            var len = Pop();
+            var second = Pop();
+            var first = Pop();
+            Push(StackKind.I4, "int32_t",
+                $"(std::memcmp((const void*)({first.Expr}), (const void*)({second.Expr}), (size_t)({len.Expr})) == 0 ? 1 : 0)");
+            return true;
+        }
+        if (declType == "System.Number" && name == "FormatInt32" && argc == 3)
+        {
+            var prov = Pop();
+            var fmt = Pop();
+            var val = Pop();
+            string tmpFmt = NewTemp("Dn2CppString*");
+            Emit($"{tmpFmt} = ({fmt.Expr}.f__length > 0 && {fmt.Expr}.f__reference != nullptr) ? dn2cpp_string_from_chars((const char16_t*){fmt.Expr}.f__reference, {fmt.Expr}.f__length) : nullptr;");
+            Push(StackKind.Ref, "Dn2CppString*",
+                $"dn2cpp_format_int_c((int32_t)({val.Expr}), 4, {tmpFmt}, (const Dn2CppNumberFormatInfo*)({prov.Expr}))");
+            return true;
+        }
+        if (declType == "System.Globalization.CompareInfo" && name == "IndexOfOrdinal" && argc == 5)
+        {
+            var ignoreCase = Pop();
+            var count = Pop();
+            var startIndex = Pop();
+            var value = Pop();
+            var source = Pop();
+            if (isInst) Pop();
+            string res = NewTemp("int32_t");
+            Emit($"{res} = ([](Dn2CppString* _src, Dn2CppString* _val, int32_t _st, int32_t _cnt, int32_t _ic) -> int32_t {{ " +
+                 "if (!_src || !_val) return -1; " +
+                 "if (_val->length == 0) return _st; " +
+                 "if (_st < 0 || _cnt < 0 || _st + _cnt > _src->length || _val->length > _cnt) return -1; " +
+                 "int32_t _lim = _st + _cnt - _val->length; " +
+                 "for (int32_t _i = _st; _i <= _lim; ++_i) { " +
+                 "  bool _m = true; " +
+                 "  for (int32_t _j = 0; _j < _val->length; ++_j) { " +
+                 "    char16_t _a = _src->chars[_i + _j], _b = _val->chars[_j]; " +
+                 "    if (_ic) { if (_a >= u'A' && _a <= u'Z') _a = (char16_t)(_a + 32); if (_b >= u'A' && _b <= u'Z') _b = (char16_t)(_b + 32); } " +
+                 "    if (_a != _b) { _m = false; break; } " +
+                 "  } " +
+                 "  if (_m) return _i; " +
+                 "} return -1; " +
+                 $"}})((Dn2CppString*)({source.Expr}), (Dn2CppString*)({value.Expr}), (int32_t)({startIndex.Expr}), (int32_t)({count.Expr}), (int32_t)({ignoreCase.Expr}));");
+            Push(StackKind.I4, "int32_t", res);
+            return true;
+        }
+        return false;
+    }
+
     private static string SigArgs(MethodSignature<TypeDesc> sig) =>
         "(" + string.Join(", ", sig.ParameterTypes.Select(p => p.ToString())) + ")";
 

@@ -1601,10 +1601,10 @@ internal sealed partial class MethodCompiler
                 ArrayOperandKind.Unchecked, ArrayOperandKind.Unchecked,
                 sameElementByConstruction: true, elementType: t);
             Emit("}");
-            Emit(StoreThrough(arrRef, arrCpp, nw, release: true));
             // The ref may name a heap field; the conditional helper also accepts
             // local and static slots.
             Emit($"dn2cpp_gc_write_barrier_if_heap((void*)({arrRef.Expr}));");
+            Emit(StoreThrough(arrRef, arrCpp, nw, release: true));
             Emit("}");
             return;
         }
@@ -1627,6 +1627,50 @@ internal sealed partial class MethodCompiler
         if (declType == "System.Array" && name == "Fill")
         {
             EmitArrayFill(msh, methodArgs[0]);
+            return;
+        }
+
+        if (declType == "System.Array" && name == "IndexOfImpl" && methodArgs.Length == 1)
+        {
+            var t = methodArgs[0];
+            var count = Pop();
+            var startIndex = Pop();
+            var value = Pop();
+            var arr = Pop();
+            string res = NewTemp("int32_t");
+            string idx = NewTemp("int32_t");
+            string end = NewTemp("int32_t");
+            string ct = CppTypes.Of(t);
+            string storage = CppTypes.StorageOf(t);
+            string dataExpr = RepOf(t) switch
+            {
+                ArrRep.I4 => $"((Dn2CppArrayI4*)({arr.Expr}))->data",
+                ArrRep.Ref => $"((Dn2CppArrayRef*)({arr.Expr}))->data",
+                _ => $"(({storage}*)((Dn2CppArrayN*)({arr.Expr}))->data)",
+            };
+            string lenExpr = $"((Dn2CppArray*)({arr.Expr}))->length";
+            string elemRead = RepOf(t) == ArrRep.Ref
+                ? $"(({ct}){dataExpr}[{idx}])"
+                : $"(({ct}){dataExpr}[{idx}])";
+            string cmpExpr;
+            if (t.IsString)
+                cmpExpr = $"dn2cpp_str_equals((Dn2CppString*){elemRead}, (Dn2CppString*)({value.Expr}))";
+            else if (RepOf(t) == ArrRep.Ref)
+                cmpExpr = $"dn2cpp_object_equals((Dn2CppObject*){elemRead}, (Dn2CppObject*)({value.Expr}))";
+            else if (t.Kind == TypeKind.Primitive || (t.Kind == TypeKind.Class && t.Class is { IsEnum: true }))
+                cmpExpr = $"({elemRead} == ({ct})({value.Expr}))";
+            else
+                cmpExpr = $"(std::memcmp(&{dataExpr}[{idx}], &{value.Expr}, sizeof({storage})) == 0)";
+
+            Emit($"{res} = -1;");
+            Emit($"if ({arr.Expr} != nullptr) {{");
+            Emit($"    {end} = (int32_t)({startIndex.Expr}) + (int32_t)({count.Expr});");
+            Emit($"    if ({end} > {lenExpr}) {end} = {lenExpr};");
+            Emit($"    for ({idx} = (int32_t)({startIndex.Expr}); {idx} < {end}; ++{idx}) {{");
+            Emit($"        if ({cmpExpr}) {{ {res} = {idx}; break; }}");
+            Emit("    }");
+            Emit("}");
+            Push(StackKind.I4, "int32_t", res);
             return;
         }
 

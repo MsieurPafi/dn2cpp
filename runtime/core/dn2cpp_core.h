@@ -36,12 +36,13 @@
 #endif
 
 // Placement qualifier for a data-segment global that can hold a live pointer to
-// a GC object. On the Emscripten/wasm GC build it corrals the global into the
-// `dn2cpp_roots` section, which the runtime registers via GC_add_roots at init:
-// bdwgc's EMSCRIPTEN arm reports an EMPTY static-data root range, so data-segment
+// a GC object. On the Emscripten/wasm and PS Vita GC builds it corrals the global
+// into the `dn2cpp_roots` section, which the runtime registers via GC_add_roots at
+// init: bdwgc's EMSCRIPTEN arm reports an EMPTY static-data root range, and the
+// Vita registers that section instead of its whole data segment, so data-segment
 // globals are otherwise invisible to the collector. Empty everywhere else —
 // native Boehm scans the whole data segment — so it must stay behaviour-neutral.
-#if defined(__EMSCRIPTEN__) && defined(DN2CPP_USE_BOEHM_GC)
+#if (defined(__EMSCRIPTEN__) || defined(__vita__)) && defined(DN2CPP_USE_BOEHM_GC)
 #define DN2CPP_GC_STATIC_ROOT __attribute__((section("dn2cpp_roots")))
 #else
 #define DN2CPP_GC_STATIC_ROOT
@@ -65,6 +66,17 @@
 #define DN2CPP_COLD
 #else
 #define DN2CPP_COLD [[gnu::cold]]
+#endif
+
+// Cold / branch-likelihood hints for out-of-line fault traps and hot-path checks.
+#if defined(__GNUC__) || defined(__clang__)
+#define DN2CPP_COLD_NORETURN [[noreturn]] __attribute__((cold, noinline))
+#define DN2CPP_LIKELY(x) __builtin_expect(!!(x), 1)
+#define DN2CPP_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+#define DN2CPP_COLD_NORETURN [[noreturn]] DN2CPP_NOINLINE
+#define DN2CPP_LIKELY(x) (x)
+#define DN2CPP_UNLIKELY(x) (x)
 #endif
 
 // Precedes a thread_local with a constant initializer. Other translation units then
@@ -1671,7 +1683,15 @@ struct Dn2CppArrayRef : Dn2CppArray
 struct Dn2CppArrayN : Dn2CppArray
 {
     int32_t elemSize;
+#if defined(__vita__)
+    // 32-bit PS Vita bdwgc uses 8-byte granules (GRANULE_BYTES == 8), so GC blocks
+    // are 8-byte aligned. Keep data at offset 16 without over-aligning Dn2CppArrayN
+    // to 16, which lets Clang emit NEON vst1/vld1 :128 that trap on Cortex-A9.
+    int32_t _pad_data;
+    alignas(8) char data[1]; // element-aligned inline storage
+#else
     alignas(16) char data[1]; // element-aligned inline storage
+#endif
 };
 
 struct Dn2CppMDArray : Dn2CppObject
@@ -3974,6 +3994,14 @@ void dn2cpp_gc_set_incremental_default(int on);
 // dn2cpp_runtime_init. Passing 0 or 1 selects the mode, while any other value
 // clears the override. The platform's force-off policy still applies last.
 void dn2cpp_gc_set_incremental_startup_override(int on);
+// Runs Boehm's finalization callbacks a collection left pending (an incremental
+// slice that finished one), so finalizers don't wait for the next allocation.
+void dn2cpp_gc_publish_pending_finalizers();
+
+#ifdef __vita__
+// The eboot's loaded data segment [lo, hi), known once the runtime is initialized.
+void dn2cpp_vita_data_segment(uintptr_t* lo, uintptr_t* hi);
+#endif
 // Enable manual finalizer-drain mode (default off). When off, a dedicated
 // background thread runs managed Finalize() bodies. When on, that thread is never
 // started; the ring is instead drained on whatever thread calls
@@ -4112,7 +4140,7 @@ int64_t dn2cpp_gc_free_bytes();
 int64_t dn2cpp_gc_allocated_bytes_current_thread();
 int64_t dn2cpp_gc_total_allocated_bytes();
 
-[[noreturn]] void dn2cpp_fail(const char* message);
+DN2CPP_COLD_NORETURN void dn2cpp_fail(const char* message);
 
 inline void Dn2CppTypeInfo::set_finalizer(Dn2CppEnumOrFinalizer::Finalizer fn)
 {
@@ -4139,14 +4167,14 @@ inline void Dn2CppTypeInfo::set_finalizer(Dn2CppEnumOrFinalizer::Finalizer fn)
 //
 // Every trap first asks dn2cpp_reflective_slot_check with the function it was entered
 // through, so a slot reflection enters directly reports its stripped body instead.
-[[noreturn]] void dn2cpp_vcall_unimplemented(Dn2CppObject* self);
+DN2CPP_COLD_NORETURN void dn2cpp_vcall_unimplemented(Dn2CppObject* self);
 // Names belong to the calling image. A null interface denotes a virtual slot.
-[[noreturn]] void dn2cpp_slot_missing_named_parts(const char* owner, const char* itf, const char* member,
+DN2CPP_COLD_NORETURN void dn2cpp_slot_missing_named_parts(const char* owner, const char* itf, const char* member,
     const void* slotFn);
 // Bit 0/1 marks a TypeInfo instead of literal text in owner/interface respectively.
-[[noreturn]] void dn2cpp_slot_missing_structural_parts(const void* owner, const void* itf,
+DN2CPP_COLD_NORETURN void dn2cpp_slot_missing_structural_parts(const void* owner, const void* itf,
     const char* member, const void* slotFn, uint32_t typeMask);
-[[noreturn]] void dn2cpp_vcall_unimplemented_named(const char* slotDesc, const void* slotFn);
+DN2CPP_COLD_NORETURN void dn2cpp_vcall_unimplemented_named(const char* slotDesc, const void* slotFn);
 // The receiver-scanning form entered through a per-signature trap thunk. The emitter
 // gives each trapped slot a thunk carrying the slot's exact C++ signature — a wasm
 // call_indirect checks the callee's type immediate, so the shared symbol above dies
@@ -4155,7 +4183,7 @@ inline void Dn2CppTypeInfo::set_finalizer(Dn2CppEnumOrFinalizer::Finalizer fn)
 // (the compiler owns any hidden struct-return buffer below it). `slotFn` is the thunk's
 // own address: the candidate scan matches slots holding it, so the report stays as
 // precise as the shared form's.
-[[noreturn]] void dn2cpp_vcall_unimplemented_at(Dn2CppObject* self, const void* slotFn);
+DN2CPP_COLD_NORETURN void dn2cpp_vcall_unimplemented_at(Dn2CppObject* self, const void* slotFn);
 // The per-signature vtable trap thunks of the image, registered by the generated init
 // prologue. For the callers that must recognise a trapped slot WITHOUT calling it
 // (dn2cpp_exception_message's override probe); one image, one registration.
@@ -4171,8 +4199,8 @@ bool dn2cpp_is_vcall_trap(const void* fn);
 void dn2cpp_reflective_slot_check(const void* slotFn, const Dn2CppTypeInfo* receiver = nullptr);
 
 // Throws a managed OverflowException (catchable), unlike dn2cpp_fail.
-[[noreturn]] void dn2cpp_overflow();
-[[noreturn]] void dn2cpp_integer_overflow(int32_t bits, int32_t isSigned);
+DN2CPP_COLD_NORETURN void dn2cpp_overflow();
+DN2CPP_COLD_NORETURN void dn2cpp_integer_overflow(int32_t bits, int32_t isSigned);
 
 // ThrowHelper trap intrinsics. The BCL's System.ThrowHelper dead-throw closures
 // (Span<T> bounds checks, Slice argument checks, …) are intrinsic-mapped to
@@ -4207,45 +4235,45 @@ inline void dn2cpp_run_initializer(void (*initializer)())
 // passes propagateFailure to reach main's unhandled-exception handler before Main runs.
 void dn2cpp_cctor_run_startup(void (*ensure)(), const char* type, bool propagateFailure = false);
 
-[[noreturn]] void dn2cpp_throw_index_out_of_range();
-[[noreturn]] void dn2cpp_throw_argument_out_of_range();
-[[noreturn]] void dn2cpp_throw_argument_null();
+DN2CPP_COLD_NORETURN void dn2cpp_throw_index_out_of_range();
+DN2CPP_COLD_NORETURN void dn2cpp_throw_argument_out_of_range();
+DN2CPP_COLD_NORETURN void dn2cpp_throw_argument_null();
 // The same naming the parameter .NET attributes the rejection to: ParamName reads it,
 // and Message carries the " (Parameter 'x')" tail ArgumentException.Message appends.
-[[noreturn]] void dn2cpp_throw_argument_null_param(const char* paramName);
+DN2CPP_COLD_NORETURN void dn2cpp_throw_argument_null_param(const char* paramName);
 // The same for a parameter name only known at run time; null or empty adds no tail.
-[[noreturn]] void dn2cpp_throw_argument_null_name(Dn2CppString* paramName);
-[[noreturn]] void dn2cpp_throw_argument();
-[[noreturn]] void dn2cpp_throw_argument_param(const char* key, const char* paramName);
+DN2CPP_COLD_NORETURN void dn2cpp_throw_argument_null_name(Dn2CppString* paramName);
+DN2CPP_COLD_NORETURN void dn2cpp_throw_argument();
+DN2CPP_COLD_NORETURN void dn2cpp_throw_argument_param(const char* key, const char* paramName);
 // An ArgumentException, ArgumentNullException or ArgumentOutOfRangeException (`ti`)
 // whose resource sentence the emitter resolved, naming `paramName` as above.
-[[noreturn]] void dn2cpp_throw_argument_text(const Dn2CppTypeInfo* ti, const char* sentence,
+DN2CPP_COLD_NORETURN void dn2cpp_throw_argument_text(const Dn2CppTypeInfo* ti, const char* sentence,
     const char* paramName);
 // `new ArgumentException(message, paramName)` over a message only known at run time; a
 // null message keeps the type's default text.
-[[noreturn]] void dn2cpp_throw_argument_message(Dn2CppString* message, const char* paramName);
+DN2CPP_COLD_NORETURN void dn2cpp_throw_argument_message(Dn2CppString* message, const char* paramName);
 // An argument exception of type `ti` whose sentence is the SR composite format `key`
 // over `args` (argc at most 3), naming `paramName` as above; a null paramName names
 // nothing and adds no tail. An absent template keeps the type's default text.
 // A nonzero hresult supplies an API-specific fault code.
-[[noreturn]] void dn2cpp_throw_argument_sr(const Dn2CppTypeInfo* ti, const char* key,
+DN2CPP_COLD_NORETURN void dn2cpp_throw_argument_sr(const Dn2CppTypeInfo* ti, const char* key,
     const char* paramName, Dn2CppString* const* args, int32_t argc, uint32_t hresult = 0);
-[[noreturn]] void dn2cpp_throw_culture_not_found(Dn2CppString* invalidCultureName,
+DN2CPP_COLD_NORETURN void dn2cpp_throw_culture_not_found(Dn2CppString* invalidCultureName,
     int32_t invalidCultureId);
 // ArgumentException(SR.Format(SR.Argument_InvalidEnumValue, value, enumName), paramName):
 // an undefined value of an enum the callee switches over.
-[[noreturn]] void dn2cpp_throw_invalid_enum_value(int32_t value, const char* enumName,
+DN2CPP_COLD_NORETURN void dn2cpp_throw_invalid_enum_value(int32_t value, const char* enumName,
     const char* paramName);
 // Math.ThrowMinMaxException: ArgumentException(SR.Format(SR.Argument_MinMaxValue, min,
 // max)), each bound spelled as its type's ToString() spells it. The typed forms format
 // the bound themselves: an integer at its width, signed or not, and a float or a double.
-[[noreturn]] void dn2cpp_throw_min_max(Dn2CppString* min, Dn2CppString* max);
-[[noreturn]] void dn2cpp_throw_min_max_int(int64_t min, int64_t max, int32_t byteWidth);
-[[noreturn]] void dn2cpp_throw_min_max_uint(uint64_t min, uint64_t max, int32_t byteWidth);
-[[noreturn]] void dn2cpp_throw_min_max_r8(double min, double max);
-[[noreturn]] void dn2cpp_throw_min_max_r4(float min, float max);
+DN2CPP_COLD_NORETURN void dn2cpp_throw_min_max(Dn2CppString* min, Dn2CppString* max);
+DN2CPP_COLD_NORETURN void dn2cpp_throw_min_max_int(int64_t min, int64_t max, int32_t byteWidth);
+DN2CPP_COLD_NORETURN void dn2cpp_throw_min_max_uint(uint64_t min, uint64_t max, int32_t byteWidth);
+DN2CPP_COLD_NORETURN void dn2cpp_throw_min_max_r8(double min, double max);
+DN2CPP_COLD_NORETURN void dn2cpp_throw_min_max_r4(float min, float max);
 template <typename T>
-[[noreturn]] inline void dn2cpp_throw_min_max_of(T min, T max)
+[[noreturn]] DN2CPP_COLD inline void dn2cpp_throw_min_max_of(T min, T max)
 {
     if constexpr (std::is_same_v<T, double>)
         dn2cpp_throw_min_max_r8(min, max);
@@ -4258,41 +4286,41 @@ template <typename T>
         dn2cpp_throw_min_max_uint(static_cast<uint64_t>(min), static_cast<uint64_t>(max),
             static_cast<int32_t>(sizeof(T)));
 }
-[[noreturn]] void dn2cpp_throw_argument_msg(const char* message);
-[[noreturn]] void dn2cpp_throw_invalid_operation();
+DN2CPP_COLD_NORETURN void dn2cpp_throw_argument_msg(const char* message);
+DN2CPP_COLD_NORETURN void dn2cpp_throw_invalid_operation();
 // The same catchable InvalidOperationException, carrying a diagnosable reason.
 // ResourceManager.GetString over a non-String entry is the caller: real .NET names the
 // type it found there, and the whole point of matching the family is that a caller's
 // `catch (InvalidOperationException)` reads a message that says what to do instead.
-[[noreturn]] void dn2cpp_throw_invalid_operation_msg(const char* message);
+DN2CPP_COLD_NORETURN void dn2cpp_throw_invalid_operation_msg(const char* message);
 // The BCL's ObjectDisposedException throw helpers (ObjectDisposedException.ThrowIf,
 // ThrowHelper.ThrowObjectDisposedException_StreamClosed, ...) — a use-after-Dispose
 // on a stream, a file handle or a CancellationTokenSource.
-[[noreturn]] void dn2cpp_throw_object_disposed();
-[[noreturn]] void dn2cpp_throw_object_disposed_named(Dn2CppString* objectName, Dn2CppString* message = nullptr);
+DN2CPP_COLD_NORETURN void dn2cpp_throw_object_disposed();
+DN2CPP_COLD_NORETURN void dn2cpp_throw_object_disposed_named(Dn2CppString* objectName, Dn2CppString* message = nullptr);
 // Math.Sign on a NaN input — .NET raises ArithmeticException (NaN has no sign).
-[[noreturn]] void dn2cpp_throw_arithmetic();
+DN2CPP_COLD_NORETURN void dn2cpp_throw_arithmetic();
 // A size computation that cannot be satisfied because the RESULT does not fit,
 // not because the allocator refused — see dn2cpp_out_of_memory_exception_type
 // for why the allocator's own failures deliberately do not come here.
-[[noreturn]] void dn2cpp_throw_out_of_memory();
-[[noreturn]] void dn2cpp_throw_type_load();
+DN2CPP_COLD_NORETURN void dn2cpp_throw_out_of_memory();
+DN2CPP_COLD_NORETURN void dn2cpp_throw_type_load();
 void dn2cpp_set_type_load_name_store(void (*store)(Dn2CppObject*, Dn2CppString*));
-[[noreturn]] void dn2cpp_throw_invalid_initializer(const char* typeName, const char* assemblyName, bool isEnum);
-[[noreturn]] void dn2cpp_throw_not_supported();
+DN2CPP_COLD_NORETURN void dn2cpp_throw_invalid_initializer(const char* typeName, const char* assemblyName, bool isEnum);
+DN2CPP_COLD_NORETURN void dn2cpp_throw_not_supported();
 // The same catchable NotSupportedException, carrying a diagnosable reason —
 // for AOT-boundary misses where the bare throw names nothing.
-[[noreturn]] void dn2cpp_throw_not_supported_msg(const char* message);
+DN2CPP_COLD_NORETURN void dn2cpp_throw_not_supported_msg(const char* message);
 // A PlatformNotSupportedException thrown as Dn2CppInvokerMissing by a reflective entry
 // whose body the image did not retain, which passes its own address as `call`, or null
 // when no reflective call may take the refusal as its own.
-[[noreturn]] void dn2cpp_throw_invoker_missing(const char* message, const void* call);
+DN2CPP_COLD_NORETURN void dn2cpp_throw_invoker_missing(const char* message, const void* call);
 // The dynamic-code-generation surface trap (Reflection.Emit, DLR CallSite,
 // Expression.Compile): catchable, message names the cut member.
-[[noreturn]] void dn2cpp_throw_platform_not_supported(const char* message);
+DN2CPP_COLD_NORETURN void dn2cpp_throw_platform_not_supported(const char* message);
 // ResourceManager's "no such resource set" — the family real .NET raises, so the
 // `catch (MissingManifestResourceException)` its documentation prescribes fires.
-[[noreturn]] void dn2cpp_throw_missing_manifest_resource(const char* message);
+DN2CPP_COLD_NORETURN void dn2cpp_throw_missing_manifest_resource(const char* message);
 // DN2CPP_TF_LAYOUT_UNKNOWN guard: a type whose CLR layout extent the emitter could not
 // model carries a meaningless instanceSize of 1, which no reader may hand to managed
 // code as a size or use as an element stride. Called by exactly those readers —
@@ -4305,42 +4333,42 @@ void dn2cpp_require_layout(const Dn2CppTypeInfo* ti);
 // decodes the reflection row, so a hot path evaluates it once at bind time.
 void dn2cpp_require_allocation_supported(const Dn2CppTypeInfo* ti);
 bool dn2cpp_allocation_unsupported(const Dn2CppTypeInfo* ti);
-[[noreturn]] void dn2cpp_throw_allocation_unsupported();
+DN2CPP_COLD_NORETURN void dn2cpp_throw_allocation_unsupported();
 // Numeric/date parse failures (the NumberStyles engine's Parse forms).
-[[noreturn]] void dn2cpp_throw_format();
+DN2CPP_COLD_NORETURN void dn2cpp_throw_format();
 // The same, carrying the input real .NET's own message quotes ("The input string 'x' was
 // not in a correct format.") — for the Parse forms, which hold the string they refused.
-[[noreturn]] void dn2cpp_throw_format_value(Dn2CppString* value);
+DN2CPP_COLD_NORETURN void dn2cpp_throw_format_value(Dn2CppString* value);
 // Dictionary<K,V>'s missing-key indexer (ThrowHelper.ThrowKeyNotFoundException<T>).
 // A typed `catch (KeyNotFoundException)` needs the matching type, so it has its
 // own handle + trap (rather than falling through to the InvalidOperation trap).
-[[noreturn]] void dn2cpp_throw_key_not_found();
+DN2CPP_COLD_NORETURN void dn2cpp_throw_key_not_found();
 // Constructor resolution with no invokable match (Activator.CreateInstance and
 // friends), matching .NET's MissingMethodException; the message carries the
 // diagnosable reason (like the dynamic-codegen PNSE trap).
-[[noreturn]] void dn2cpp_throw_missing_method(const char* message);
-[[noreturn]] void dn2cpp_throw_missing_default_constructor(const Dn2CppTypeInfo* ti,
+DN2CPP_COLD_NORETURN void dn2cpp_throw_missing_method(const char* message);
+DN2CPP_COLD_NORETURN void dn2cpp_throw_missing_default_constructor(const Dn2CppTypeInfo* ti,
     bool hasDefaultConstructor);
-[[noreturn]] void dn2cpp_throw_missing_abstract_or_interface(const Dn2CppTypeInfo* ti);
-[[noreturn]] void dn2cpp_throw_member_access(const char* message);
+DN2CPP_COLD_NORETURN void dn2cpp_throw_missing_abstract_or_interface(const Dn2CppTypeInfo* ti);
+DN2CPP_COLD_NORETURN void dn2cpp_throw_member_access(const char* message);
 // An invoked interface slot or generic-virtual case with no most specific
 // default body. The emitter bakes .NET's message into the call; the exception
 // carries .NET's HResult.
-[[noreturn]] void dn2cpp_throw_ambiguous_implementation(const char* message);
+DN2CPP_COLD_NORETURN void dn2cpp_throw_ambiguous_implementation(const char* message);
 // The same exception for a receiver whose type the emitter cannot name (a
 // MakeGenericType instantiation): its Type.ToString() between head and tail.
-[[noreturn]] void dn2cpp_throw_ambiguous_implementation_for(const void* receiver, const char* head, const char* tail);
+DN2CPP_COLD_NORETURN void dn2cpp_throw_ambiguous_implementation_for(const void* receiver, const char* head, const char* tail);
 // A runtime entry point's null managed receiver (matching real .NET's
 // NullReferenceException for the instance call it stands in for) — catchable,
 // where the dereference it replaces was a SIGSEGV.
-[[noreturn]] void dn2cpp_throw_null_reference();
+DN2CPP_COLD_NORETURN void dn2cpp_throw_null_reference();
 // A closed delegate constructed over an instance method with a null target: .NET's
 // constructor raises ArgumentException with this message instead of binding it.
-[[noreturn]] void dn2cpp_throw_delegate_null_this();
+DN2CPP_COLD_NORETURN void dn2cpp_throw_delegate_null_this();
 // An integer division or remainder whose divisor is zero, matching .NET's
 // DivideByZeroException. Out of line and [[noreturn]] so the inline guards below
 // carry no code on the taken-never path.
-[[noreturn]] void dn2cpp_throw_divide_by_zero();
+DN2CPP_COLD_NORETURN void dn2cpp_throw_divide_by_zero();
 
 // Refuses a managed Type where the runtime reads its own: CoreCLR's ArgumentException once
 // the program dispatches managed reflection classes, else a PlatformNotSupportedException
@@ -4378,54 +4406,54 @@ inline bool dn2cpp_any_managed_type(const Dn2CppArrayRef* types)
 // Generic typed trap (throw a bare managed exception of `ti`). Shared so the
 // per-namespace intrinsic units (e.g. intrinsics/dn2cpp_system_io.cpp) can raise
 // the matching .NET exception type without pulling in its construction IL.
-[[noreturn]] void dn2cpp_throw_of(const Dn2CppTypeInfo* ti);
+DN2CPP_COLD_NORETURN void dn2cpp_throw_of(const Dn2CppTypeInfo* ti);
 // The message real .NET's parameterless ctor of `ti` gives, or null for a type this
 // runtime does not raise. dn2cpp_throw_of seeds every trap with it.
 Dn2CppString* dn2cpp_default_message(const Dn2CppTypeInfo* ti);
 // The same trap with the message the EMITTER already resolved (a ThrowHelper sink whose
 // call site named its ExceptionResource).
-[[noreturn]] void dn2cpp_throw_of_msg(const Dn2CppTypeInfo* ti, const char* message);
+DN2CPP_COLD_NORETURN void dn2cpp_throw_of_msg(const Dn2CppTypeInfo* ti, const char* message);
 // The same around `inner`, held by the caller in scanned memory (a ThrowHelper sink's
 // exception operand); a null `message` keeps `ti`'s default text.
-[[noreturn]] void dn2cpp_throw_of_msg_inner(const Dn2CppTypeInfo* ti, const char* message,
+DN2CPP_COLD_NORETURN void dn2cpp_throw_of_msg_inner(const Dn2CppTypeInfo* ti, const char* message,
     Dn2CppObject* inner);
 // ThrowHelper.ThrowArgumentException_BadComparer: the ArgumentException naming the
 // comparer's ToString ("" for null).
-[[noreturn]] void dn2cpp_throw_bad_comparer(Dn2CppObject* comparer);
+DN2CPP_COLD_NORETURN void dn2cpp_throw_bad_comparer(Dn2CppObject* comparer);
 // The same trap with a one-argument SR composite format as its message — for the sites
 // holding the operand .NET's own sentence names (the string that failed to parse, the
 // duplicate dictionary key). Falls back to `ti`'s default text if the key is absent.
-[[noreturn]] void dn2cpp_throw_sr1(const Dn2CppTypeInfo* ti, const char* key, Dn2CppString* a0);
+DN2CPP_COLD_NORETURN void dn2cpp_throw_sr1(const Dn2CppTypeInfo* ti, const char* key, Dn2CppString* a0);
 // The same over a two-argument format.
-[[noreturn]] void dn2cpp_throw_sr2(const Dn2CppTypeInfo* ti, const char* key, Dn2CppString* a0,
+DN2CPP_COLD_NORETURN void dn2cpp_throw_sr2(const Dn2CppTypeInfo* ti, const char* key, Dn2CppString* a0,
     Dn2CppString* a1);
 // The ArgumentException a built-in's CompareTo(object) raises for a box of another type.
 // .NET's message names the RECEIVER's type `self`; a type without one keeps the default.
-[[noreturn]] void dn2cpp_throw_compareto_type_mismatch(const Dn2CppTypeInfo* self);
-[[noreturn]] void dn2cpp_throw_sr0(const Dn2CppTypeInfo* ti, const char* key);
+DN2CPP_COLD_NORETURN void dn2cpp_throw_compareto_type_mismatch(const Dn2CppTypeInfo* self);
+DN2CPP_COLD_NORETURN void dn2cpp_throw_sr0(const Dn2CppTypeInfo* ti, const char* key);
 // ArgumentOutOfRangeException naming `paramName` with `value` as its ActualValue, the
 // " (Parameter 'x')" and "Actual value was v." tails real .NET's Message overrides
 // append; `key` is a "{0} ('{1}')…" resource taking (paramName, value).
-[[noreturn]] void dn2cpp_throw_argument_out_of_range_value(const char* key,
+DN2CPP_COLD_NORETURN void dn2cpp_throw_argument_out_of_range_value(const char* key,
     const char* paramName, int32_t value);
 // A "{0} ('{1}') ... '{2}'." sentence over (paramName, value, bound), with
 // the rejected Int32 value stored as ActualValue.
-[[noreturn]] void dn2cpp_throw_argument_out_of_range_bound(const char* key,
+DN2CPP_COLD_NORETURN void dn2cpp_throw_argument_out_of_range_bound(const char* key,
     const char* paramName, int32_t value, int32_t bound);
 // The Timer overload determines whether ActualValue is an Int32 or an Int64.
-[[noreturn]] void dn2cpp_throw_argument_out_of_range_bound(const char* key,
+DN2CPP_COLD_NORETURN void dn2cpp_throw_argument_out_of_range_bound(const char* key,
     const char* paramName, int64_t value, int64_t bound, int32_t byteWidth);
 // An unsigned bound check formats both operands as UInt32 and boxes that type.
-[[noreturn]] void dn2cpp_throw_argument_out_of_range_bound_u32(const char* key,
+DN2CPP_COLD_NORETURN void dn2cpp_throw_argument_out_of_range_bound_u32(const char* key,
     const char* paramName, uint32_t value, uint32_t bound);
 // The same without an actual-value tail: `key` is a plain sentence, and only the
 // " (Parameter 'x')" ArgumentException.Message appends is added.
-[[noreturn]] void dn2cpp_throw_argument_out_of_range_param(const char* key,
+DN2CPP_COLD_NORETURN void dn2cpp_throw_argument_out_of_range_param(const char* key,
     const char* paramName);
 // Uses the supplied box and text for a timeout rejected as a TimeSpan.
-[[noreturn]] void dn2cpp_throw_argument_out_of_range_actual(const char* sentence,
+DN2CPP_COLD_NORETURN void dn2cpp_throw_argument_out_of_range_actual(const char* sentence,
     const char* paramName, Dn2CppObject* actual, Dn2CppString* actualText);
-[[noreturn]] void dn2cpp_throw_argument_out_of_range_actual_sr1(const char* key,
+DN2CPP_COLD_NORETURN void dn2cpp_throw_argument_out_of_range_actual_sr1(const char* key,
     Dn2CppString* arg, const char* paramName, Dn2CppObject* actual, Dn2CppString* actualText);
 
 
@@ -4575,6 +4603,39 @@ inline TTo dn2cpp_convert_to_integer_native(TFrom v)
         // The compiler folds a constant through the checks, not through an instruction.
         if (!DN2CPP_IS_KNOWN_CONSTANT(v))
             return dn2cpp_trunc_sat<TTo>(v);
+    }
+#elif defined(__arm__) && !defined(__aarch64__) && defined(__VFP_FP__) && !defined(__SOFTFP__)
+    // ARMv7 VFP vcvt.{s32,u32}.{f32,f64} truncates toward zero, saturates to
+    // [INT32_MIN, INT32_MAX] / [0, UINT32_MAX] on overflow, and maps NaN to 0
+    // (ARM DDI 0406C FPToFixed) — bit-exact with the C++ range checks below.
+#if defined(__ARM_FP) && (__ARM_FP & 8)
+    constexpr bool has_vfp_f64 = true;
+#else
+    constexpr bool has_vfp_f64 = false;
+#endif
+    if constexpr (sizeof(TTo) == 4 && (std::is_same_v<TFrom, float> || (has_vfp_f64 && std::is_same_v<TFrom, double>)))
+    {
+        if (!DN2CPP_IS_KNOWN_CONSTANT(v))
+        {
+            float tmp;
+            if constexpr (std::is_same_v<TFrom, float>)
+            {
+                if constexpr (std::is_signed_v<TTo>)
+                    __asm__("vcvt.s32.f32 %0, %1" : "=t"(tmp) : "t"(v));
+                else
+                    __asm__("vcvt.u32.f32 %0, %1" : "=t"(tmp) : "t"(v));
+            }
+            else
+            {
+                if constexpr (std::is_signed_v<TTo>)
+                    __asm__("vcvt.s32.f64 %0, %P1" : "=t"(tmp) : "w"(v));
+                else
+                    __asm__("vcvt.u32.f64 %0, %P1" : "=t"(tmp) : "w"(v));
+            }
+            TTo res;
+            std::memcpy(&res, &tmp, sizeof(res));
+            return res;
+        }
     }
 #endif
     // 2^(bits-1) for signed / 2^bits for unsigned targets: TTo's max itself may
@@ -4939,7 +5000,7 @@ struct Dn2CppShadowFrame
     ~Dn2CppShadowFrame() { s->depth--; }
 };
 
-[[noreturn]] inline void dn2cpp_throw(Dn2CppObject* obj)
+[[noreturn]] DN2CPP_COLD inline void dn2cpp_throw(Dn2CppObject* obj)
 {
     if (obj == nullptr)
         dn2cpp_throw_null_reference();
@@ -4953,7 +5014,7 @@ struct Dn2CppShadowFrame
 // re-raise a STORED exception through dn2cpp_throw — the interpreter's rethrow
 // opcode and faulted/canceled Task propagation. IL rethrow in AOT code lowers
 // to a bare C++ `throw;` and never comes through here.
-[[noreturn]] void dn2cpp_rethrow(Dn2CppObject* obj);
+DN2CPP_COLD_NORETURN void dn2cpp_rethrow(Dn2CppObject* obj);
 
 // The exception a finally or fault handler re-raises after its body. One
 // trivially destructible pointer, so a region emits no cleanup: a handler body
@@ -5301,16 +5362,24 @@ void* dn2cpp_alloc_atomic(size_t size);
 // Whether a block, given by its first byte, came from dn2cpp_alloc_atomic. The calloc
 // fallback cannot tell and has no collector that would scan: false.
 bool dn2cpp_gc_is_atomic(const void* block);
+// Zero-filled pointer-free GC allocation (for pointer-free managed reference instances).
+void* dn2cpp_alloc_atomic_zero(size_t size);
 
 // Pinned (uncollectable but scanned) allocation for objects whose only
 // reference lives outside the GC heap (e.g. inside Godot engine objects).
 void* dn2cpp_alloc_pinned(size_t size);
 void dn2cpp_free_pinned(void* p);
 
-// Incremental-GC write barriers. Call after publishing managed references.
-// The first form requires an address inside GC-managed storage; the second is
-// for an arbitrary byref which may instead name the stack or static data —
-// both are always rescanned as roots, so neither needs dirtying.
+// Incremental-GC write barriers. Call BEFORE storing managed references, with
+// the values still held where they come from (a local, a register, a source
+// object). A world stop between the barrier and the store then finds each value
+// where it is still held; one after the store finds the destination's page
+// dirty. Called after the store instead, a stop between the two finds the page
+// clean and may find the value nowhere else, and a still-unmarked object the
+// store published is freed. The first form requires an address inside
+// GC-managed storage; the second is for an arbitrary byref which may instead
+// name the stack or static data — both are always rescanned as roots, so
+// neither needs dirtying.
 //
 // Barrier every managed-reference store rather than reasoning about the
 // target's colour: a just-allocated object is not reliably white, since mark
@@ -5318,7 +5387,61 @@ void dn2cpp_free_pinned(void* p);
 // re-dirties an already-marked one depends on where the compiler kept the
 // pointer — and stops happening at all under GC_ALL_INTERIOR_POINTERS.
 #if defined(DN2CPP_USE_BOEHM_GC) && !defined(GC_DISABLE_INCREMENTAL)
+#if !defined(LARGE_CONFIG) && !defined(SMALL_CONFIG) && !defined(SN_TARGET_PSP2) \
+    && !defined(DN2CPP_GC_NO_INLINE_WRITE_BARRIER)
+#define DN2CPP_GC_HAS_INLINE_WRITE_BARRIER 1
+// Exported by upstream bdwgc (os_dep.c / misc.c) when MANUAL_VDB incremental mode
+// is active: NULL when incremental mode is off, `(volatile uintptr_t*)1` when
+// MANUAL_VDB is active without the lock-free 4 KiB / 2^18 bitmap (forces slow path),
+// otherwise points to GC_dirty_pages (4 KiB HBLKSIZE, 2^18 PHT entries).
+extern "C" volatile uintptr_t* GC_manual_vdb_dirty_pages;
+#if defined(__GNUC__) || defined(__clang__)
+[[gnu::noinline, gnu::cold]]
+#endif
+void dn2cpp_gc_write_barrier_slow(void* heapAddress);
+
+inline void dn2cpp_gc_write_barrier(void* heapAddress)
+{
+    if (heapAddress == nullptr)
+        return;
+#if defined(__GNUC__) || defined(__clang__)
+    volatile uintptr_t* dp = __atomic_load_n(&GC_manual_vdb_dirty_pages, __ATOMIC_RELAXED);
+#else
+    volatile uintptr_t* dp = GC_manual_vdb_dirty_pages;
+#endif
+    const uintptr_t dp_raw = reinterpret_cast<uintptr_t>(dp);
+#if defined(__GNUC__) || defined(__clang__)
+    if (__builtin_expect(dp_raw <= uintptr_t{1}, 0))
+#else
+    if (dp_raw <= uintptr_t{1})
+#endif
+    {
+        if (dp_raw == uintptr_t{1})
+        {
+            dn2cpp_gc_write_barrier_slow(heapAddress);
+            std::atomic_signal_fence(std::memory_order_release);
+        }
+        return;
+    }
+    constexpr unsigned kWordShift = sizeof(uintptr_t) == 4 ? 5u : 6u;
+    constexpr uintptr_t kWordMask = sizeof(uintptr_t) * 8u - 1u;
+    const uintptr_t idx = (reinterpret_cast<uintptr_t>(heapAddress) >> 12) & uintptr_t{0x3FFFFu};
+    const uintptr_t mask = uintptr_t{1} << (idx & kWordMask);
+#if defined(__GNUC__) || defined(__clang__)
+    if (__builtin_expect((__atomic_load_n(&dp[idx >> kWordShift], __ATOMIC_RELAXED) & mask) == 0, 0))
+        dn2cpp_gc_write_barrier_slow(heapAddress);
+#else
+    if ((dp[idx >> kWordShift] & mask) == 0)
+        dn2cpp_gc_write_barrier_slow(heapAddress);
+#endif
+    // Prevent the compiler from hoisting the following reference store ahead of the
+    // dirty-bit check or slow-path call (a world stop between store and barrier would
+    // see a clean page and could lose the stored referent).
+    std::atomic_signal_fence(std::memory_order_release);
+}
+#else
 void dn2cpp_gc_write_barrier(void* heapAddress);
+#endif
 inline void dn2cpp_gc_write_barrier_if_heap(void* address)
 {
 #if defined(__GNUC__) || defined(__clang__)
@@ -5369,16 +5492,21 @@ inline void dn2cpp_store_release(T* slot, std::remove_cv_t<T> value)
 template <typename T>
 inline void dn2cpp_gc_store_ref(T** slot, T* value)
 {
+    if (value != nullptr)
+        dn2cpp_gc_write_barrier(slot);
     dn2cpp_store_release(slot, value);
-    dn2cpp_gc_write_ref_barrier(slot, value);
 }
 
-// Release publishes the referent's fields to readers that acquire the pointer.
+// The same store into a slot readers may load without holding the lock the writer
+// holds: release, so acquiring the pointer acquires the referent's fields. The
+// barrier still PRECEDES the store and is unaffected by it — it takes the slot's
+// address only, and dirties a page in the collector's own bitmap.
 template <typename T>
 inline void dn2cpp_gc_store_ref(std::atomic<T*>* slot, T* value)
 {
+    if (value != nullptr)
+        dn2cpp_gc_write_barrier(slot);
     slot->store(value, std::memory_order_release);
-    dn2cpp_gc_write_ref_barrier(slot, value);
 }
 
 // Reference-bearing bulk moves must use this rather than raw memmove. References moved
@@ -5494,10 +5622,10 @@ const Dn2CppTypeInfo* dn2cpp_dispatch_interface_of(const Dn2CppTypeInfo* t, cons
 // (class, interface, method) descriptor and its own address baked in — exact even on
 // a metadata-stripped image. _anon is kept for the rare slot the emitter has neither a
 // signature nor a descriptor for. Each asks dn2cpp_reflective_slot_check first.
-[[noreturn]] void dn2cpp_itf_slot_missing(void* self);
-[[noreturn]] void dn2cpp_itf_slot_missing_at(void* self, const void* slotFn);
-[[noreturn]] void dn2cpp_itf_slot_missing_anon();
-[[noreturn]] void dn2cpp_itf_slot_missing_named(const char* slotDesc, const void* slotFn);
+DN2CPP_COLD_NORETURN void dn2cpp_itf_slot_missing(void* self);
+DN2CPP_COLD_NORETURN void dn2cpp_itf_slot_missing_at(void* self, const void* slotFn);
+DN2CPP_COLD_NORETURN void dn2cpp_itf_slot_missing_anon();
+DN2CPP_COLD_NORETURN void dn2cpp_itf_slot_missing_named(const char* slotDesc, const void* slotFn);
 Dn2CppObject* dn2cpp_isinst(Dn2CppObject* obj, const Dn2CppTypeInfo* ti);
 // The pure (source type-info, target type-info) decision behind dn2cpp_isinst,
 // cached per pair: base chain + interface rows, generic variance, and the array
@@ -5543,7 +5671,7 @@ Dn2CppObject* dn2cpp_box_large_no_refs(const Dn2CppTypeInfo* ti, const void* val
 template <size_t Size, typename Source>
 DN2CPP_NOINLINE Dn2CppObject* dn2cpp_box_fixed(const Dn2CppTypeInfo* ti, Source source)
 {
-    auto* obj = static_cast<Dn2CppObject*>(dn2cpp_alloc(sizeof(Dn2CppObject) + Size));
+    auto* obj = static_cast<Dn2CppObject*>(dn2cpp_alloc_atomic(sizeof(Dn2CppObject) + Size));
     obj->type = ti;
     if constexpr (std::is_pointer_v<Source>)
         std::memcpy(obj + 1, source, Size);
@@ -5568,11 +5696,16 @@ DN2CPP_FORCE_INLINE Dn2CppObject* dn2cpp_box(const Dn2CppTypeInfo* ti, const T* 
     else
         return dn2cpp_box_large_no_refs(ti, value, sizeof(T));
 }
-
 // The same box where the caller cannot know the size — the type is a RuntimeTypeHandle,
 // i.e. a run-time value (RuntimeHelpers.Box). Takes the payload width off the handle.
 Dn2CppObject* dn2cpp_box_by_handle(const Dn2CppTypeInfo* ti, const void* value);
-void* dn2cpp_unbox(Dn2CppObject* obj, const Dn2CppTypeInfo* ti);
+DN2CPP_NOINLINE void* dn2cpp_unbox_slow(Dn2CppObject* obj, const Dn2CppTypeInfo* ti);
+inline void* dn2cpp_unbox(Dn2CppObject* obj, const Dn2CppTypeInfo* ti)
+{
+    if (DN2CPP_LIKELY(obj != nullptr && obj->type == ti))
+        return obj + 1;
+    return dn2cpp_unbox_slow(obj, ti);
+}
 // The value of a boxed bool, char or integer of at most 32 bits, as the evaluation stack
 // holds it. `t` is the type of the box, or the underlying type of a boxed enum. The
 // payload is 32 bits wide, but a store through a pointer into the box (unbox,
@@ -6877,17 +7010,17 @@ inline int32_t dn2cpp_threadpool_queue_value(Dn2CppObject* callback, T state)
         dn2cpp_throw_argument_null_param("callBack");
     auto* item = static_cast<Dn2CppThreadPoolValueState<T>*>(
         dn2cpp_alloc(sizeof(Dn2CppThreadPoolValueState<T>)));
+    // T may itself be a managed reference or contain managed references.
+    dn2cpp_gc_write_barrier(item);
     item->type = &dn2cpp_object_type;
     item->callback = callback;
     item->state = state;
-    // T may itself be a managed reference or contain managed references.
-    dn2cpp_gc_write_barrier(item);
     auto* del = static_cast<Dn2CppDelegate*>(dn2cpp_alloc(sizeof(Dn2CppDelegate)));
+    dn2cpp_gc_write_barrier(del);
     del->type = &dn2cpp_object_type;
     del->target = item;
     del->method = reinterpret_cast<void*>(&dn2cpp_threadpool_value_thunk<T>);
     del->prev = nullptr;
-    dn2cpp_gc_write_barrier(del);
     return dn2cpp_threadpool_queue(del, nullptr);
 }
 // ThreadPool.UnsafeQueueUserWorkItem(IThreadPoolWorkItem, bool) — fire-and-forget
@@ -7857,9 +7990,9 @@ inline uint32_t dn2cpp_hashhelpers_fastmod(uint32_t value, uint32_t divisor, uin
 // when the check is present and fires.
 inline void dn2cpp_bounds_check(Dn2CppArray* arr, int32_t index)
 {
-    if (arr == nullptr)
+    if (DN2CPP_UNLIKELY(arr == nullptr))
         dn2cpp_throw_null_reference();
-    if (index < 0 || index >= arr->length)
+    if (DN2CPP_UNLIKELY(static_cast<uint32_t>(index) >= static_cast<uint32_t>(arr->length)))
         dn2cpp_throw_index_out_of_range();
 }
 
@@ -8163,6 +8296,15 @@ inline Dn2CppObject* dn2cpp_ldelem_ref(Dn2CppArrayRef* arr, int32_t index)
     return arr->data[index];
 }
 
+// Logs a failed array element type check (names, pointers, and where each
+// pointer lives) through the host's diagnostic sink before the caller throws.
+// `site` starting with 'c' (Array.Copy) reads `value` as the destination array.
+[[gnu::cold]] void dn2cpp_array_mismatch_report(const char* site, const Dn2CppObject* arr,
+    const Dn2CppTypeInfo* want, const Dn2CppObject* value);
+// The host's line sink for runtime diagnostics (level 0 info, 1 warning);
+// stderr when unset.
+DN2CPP_RT_EXPORT void dn2cpp_set_diag_sink(void (*sink)(int32_t level, const char* line));
+
 // Writable SZ byrefs require exact element identity. Each entry sequences bounds
 // in CLR order; bounds opt-outs retain this contract and readonly. permits covariance.
 inline void dn2cpp_sz_require_address_element(Dn2CppArrayRef* arr,
@@ -8171,11 +8313,15 @@ inline void dn2cpp_sz_require_address_element(Dn2CppArrayRef* arr,
     if (arr == nullptr)
         dn2cpp_throw_null_reference();
     if (arr->type == nullptr || arr->type->elementType != element)
+    {
+        dn2cpp_array_mismatch_report("ldelema", (Dn2CppObject*)arr, element, nullptr);
         dn2cpp_throw_of(&dn2cpp_array_type_mismatch_exception_type);
+    }
 }
 
 // Throws ArrayTypeMismatchException unless an element of type `element` can hold `value`.
 void dn2cpp_array_check_element_type(const Dn2CppTypeInfo* value, const Dn2CppTypeInfo* element);
+void dn2cpp_array_check_store_ref_slow(Dn2CppObject* arr, Dn2CppObject* value);
 
 // Reference stores use the actual element identity on both SZ and MD layouts.
 inline void dn2cpp_array_check_store_ref(Dn2CppObject* arr, Dn2CppObject* value)
@@ -8183,8 +8329,8 @@ inline void dn2cpp_array_check_store_ref(Dn2CppObject* arr, Dn2CppObject* value)
     if (value == nullptr)
         return;
     const Dn2CppTypeInfo* element = arr->type->elementType;
-    if (value->type != element && element != &dn2cpp_object_type)
-        dn2cpp_array_check_element_type(value->type, element);
+    if (DN2CPP_UNLIKELY(value->type != element && element != &dn2cpp_object_type))
+        dn2cpp_array_check_store_ref_slow(arr, value);
 }
 
 // Bounds-check opt-outs still enforce the array's actual reference element type.
@@ -8608,7 +8754,10 @@ inline Dn2CppMDArray* dn2cpp_md_require_address_element(Dn2CppMDArray* arr,
     if (arr == nullptr)
         dn2cpp_throw_null_reference();
     if (arr->type == nullptr || arr->type->elementType != element)
+    {
+        dn2cpp_array_mismatch_report("md ldelema", (Dn2CppObject*)arr, element, nullptr);
         dn2cpp_throw_of(&dn2cpp_array_type_mismatch_exception_type);
+    }
     return arr;
 }
 

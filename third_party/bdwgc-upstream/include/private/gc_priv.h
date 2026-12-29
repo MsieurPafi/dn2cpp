@@ -514,6 +514,13 @@ EXTERN_C_END
 # define MS_TIME_DIFF(a,b) ((unsigned long)n3ds_convert_tick_to_ms((a)-(b)))
 # define NS_FRAC_TIME_DIFF(a, b) 0UL /* TODO: implement it */
 
+#elif defined(__vita__)
+# include <psp2/kernel/processmgr.h>
+# define CLOCK_TYPE SceUInt64
+# define GET_TIME(x) (void)((x) = sceKernelGetProcessTimeWide())
+# define MS_TIME_DIFF(a, b) ((unsigned long)(((a) - (b)) / 1000U))
+# define NS_FRAC_TIME_DIFF(a, b) ((unsigned long)((((a) - (b)) % 1000U) * 1000U))
+
 #elif defined(NINTENDO_SWITCH) \
       || (((defined(LINUX) && defined(__USE_POSIX199309)) \
            || defined(CYGWIN32)) && defined(_POSIX_TIMERS))
@@ -1059,10 +1066,17 @@ typedef word page_hash_table[PHT_SIZE];
   /* And, one more version for GC_add_to_black_list_normal/stack        */
   /* (invoked indirectly by GC_do_local_mark) and                       */
   /* async_set_pht_entry_from_index (invoked by GC_dirty or the write   */
-  /* fault handler).                                                    */
+  /* fault handler).  Read before RMW: dirty bits are only cleared      */
+  /* while the world is stopped, so a relaxed load avoids exclusive     */
+  /* cacheline traffic / LDREX-STREX when the page is already dirty.    */
 # define set_pht_entry_from_index_concurrent(bl, index) \
-                AO_or((volatile AO_t *)&(bl)[divWORDSZ(index)], \
-                      (AO_t)((word)1 << modWORDSZ(index)))
+    do { \
+      word pht_idx_ = (index); \
+      volatile AO_t *pht_word_p_ = (volatile AO_t *)&(bl)[divWORDSZ(pht_idx_)]; \
+      AO_t pht_mask_ = (AO_t)((word)1 << modWORDSZ(pht_idx_)); \
+      if ((AO_load(pht_word_p_) & pht_mask_) == 0) \
+        AO_or(pht_word_p_, pht_mask_); \
+    } while (0)
 #else
 # define set_pht_entry_from_index_concurrent(bl, index) \
                 set_pht_entry_from_index(bl, index)
@@ -2616,6 +2630,10 @@ GC_EXTERN GC_bool GC_print_back_height;
                 /* The incremental collection is in the manual VDB      */
                 /* mode.  Assumes GC_incremental is true.  Should not   */
                 /* be modified once GC_incremental is set to true.      */
+  GC_API volatile GC_word *GC_manual_vdb_dirty_pages;
+                /* Non-NULL iff GC_manual_vdb is active with the 4 KiB  */
+                /* / 2^18-entry lock-free dirty-page bitmap; points to  */
+                /* GC_dirty_pages for client inline write barriers.     */
 
 # define GC_auto_incremental (GC_incremental && !GC_manual_vdb)
 

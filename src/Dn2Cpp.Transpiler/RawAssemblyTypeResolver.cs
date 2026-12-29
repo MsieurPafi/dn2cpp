@@ -9,6 +9,7 @@ internal sealed class RawAssemblyTypeResolver<TModule> where TModule : notnull
     private readonly Dictionary<TModule, (string Name, MetadataReader Reader)> _modules = new();
     private readonly Dictionary<(string Assembly, string Namespace, string Name), (MetadataReader Reader, AssemblyReferenceHandle Scope)> _typeForwarders = new();
     private readonly Dictionary<string, string> _loadedAssemblyNames = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _coreLibFacades = new(StringComparer.OrdinalIgnoreCase);
 
     public RawAssemblyTypeResolver(IEnumerable<(TModule Module, string Name, MetadataReader Reader)> modules)
     {
@@ -22,6 +23,9 @@ internal sealed class RawAssemblyTypeResolver<TModule> where TModule : notnull
                 if (type.Implementation.Kind != HandleKind.AssemblyReference) continue;
                 _typeForwarders.TryAdd((name, reader.GetString(type.Namespace), reader.GetString(type.Name)),
                     (reader, (AssemblyReferenceHandle)type.Implementation));
+                if (reader.TypeDefinitions.Count <= 1 && reader.StringComparer.Equals(
+                    reader.GetAssemblyReference((AssemblyReferenceHandle)type.Implementation).Name, "System.Private.CoreLib"))
+                    _coreLibFacades.Add(name);
             }
         }
     }
@@ -191,6 +195,19 @@ internal sealed class RawAssemblyTypeResolver<TModule> where TModule : notnull
                 {
                     var info = _modules[module];
                     if (info.Name == target && info.Reader.GetTypeDefinition(handle).GetDeclaringType().IsNil)
+                        return (module, handle);
+                }
+            }
+            // Where mscorlib is the corlib (Unity's Mono and IL2CPP), its references include
+            // CoreLib's internal types, which the loaded mscorlib facade does not forward.
+            if (!scope.IsNil && loaded && assembly.Equals("mscorlib", StringComparison.OrdinalIgnoreCase)
+                && _coreLibFacades.Contains(assembly))
+            {
+                if (checkReferences && !MatchesReference("System.Private.CoreLib", scopeReader, scope)) return null;
+                foreach (var (module, handle) in candidates)
+                {
+                    var info = _modules[module];
+                    if (info.Name == "System.Private.CoreLib" && info.Reader.GetTypeDefinition(handle).GetDeclaringType().IsNil)
                         return (module, handle);
                 }
             }

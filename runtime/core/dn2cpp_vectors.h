@@ -27,7 +27,13 @@
 // ---------------------------------------------------------------------------
 
 template <int N>
+#if defined(__vita__)
+// Match 32-bit PS Vita bdwgc GRANULE_BYTES (8) so managed types holding vectors
+// stay within the GC allocator's alignment guarantee and never trigger ARMv7 :128 traps.
+struct alignas(N <= 8 ? N : 8) Dn2CppVec {
+#else
 struct alignas(N <= 16 ? N : 16) Dn2CppVec {
+#endif
     unsigned char b[N];
 };
 

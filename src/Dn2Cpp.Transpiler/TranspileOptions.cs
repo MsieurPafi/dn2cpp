@@ -129,6 +129,10 @@ public sealed record TranspileOptions
     /// Conservative, and High to Aggressive.</summary>
     public ReflectionTrimLevel? ReflectionTrimLevel { get; init; }
 
+    /// <summary><c>--float-semantics</c>: how float32 arithmetic in user assemblies
+    /// is evaluated. It changes the emitted C++.</summary>
+    public FloatSemantics FloatSemantics { get; init; } = FloatSemantics.Ieee32;
+
     /// <summary>Types whose reflection metadata is kept when trimming is enabled
     /// (<c>--reflection-root</c>, repeatable). A root
     /// matching no loaded type is a hard error.</summary>
@@ -230,4 +234,19 @@ public sealed record TranspileOptions
     /// helper name — as TSV, then stop before reachability; nothing is emitted. Null
     /// (default) transpiles normally.</summary>
     public string? IsaSurfaceDump { get; init; }
+}
+
+/// <summary>How float32 arithmetic is evaluated.</summary>
+public enum FloatSemantics
+{
+    /// <summary>Every float32 operation rounds to float32, as CoreCLR and IL2CPP do.</summary>
+    Ieee32,
+
+    /// <summary>Unity's Mono (its JIT runs with <c>-O=-float32</c>): float32 operands are
+    /// evaluated in double and round to float32 only when stored to a local, argument,
+    /// field, array element or pointer, passed as an argument, returned, or converted by
+    /// <c>conv.r4</c>. A comparison, a branch join, <c>conv.r8</c> and an integer
+    /// conversion see the unrounded double. Applies to non-framework assemblies only:
+    /// the BCL here is CoreCLR's, whose float32 code assumes float32 rounding.</summary>
+    Mono,
 }

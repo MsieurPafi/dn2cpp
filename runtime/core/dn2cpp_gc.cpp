@@ -24,8 +24,8 @@
 #include <cerrno>   // File.Delete errno/ENOENT
 #include <cstdlib>  // Environment.GetEnvironmentVariable getenv
 #include <cstring>  // Type.Assembly identity name compare (dn2cpp_assembly_equals)
-#ifdef _WIN32
-#include <malloc.h> // Windows CRT _aligned_malloc/_aligned_realloc/_aligned_free
+#if defined(_WIN32) || defined(__vita__)
+#include <malloc.h> // _aligned_malloc/_aligned_realloc/_aligned_free / memalign
 #endif
 #ifdef _WIN32
 // GetLastError() for dn2cpp_pinvoke_capture_last_error. NOMINMAX / WIN32_LEAN_AND_MEAN
@@ -48,6 +48,75 @@
 #include "platform/dn2cpp_pal.h"
 
 #include "dn2cpp_runtime_internal.h" // cross-TU internals of the split runtime unit
+
+#include <cstdarg>
+void dn2cpp_diag_printf(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+
+// GC.GetAllocatedBytesForCurrentThread accounting: per-thread cumulative REQUESTED
+// bytes (no granule rounding), pinned blocks included — slightly above real .NET.
+static thread_local uint64_t t_gc_bytes_allocated;
+
+#ifdef __vita__
+#include <psp2/kernel/modulemgr.h>
+#include <psp2/kernel/threadmgr.h>
+
+// The first byte of the eboot's data segment (the linker script's symbol).
+extern char __data_start[];
+
+// The loaded data segment, from __data_start (dn2cpp_vita_data_segment).
+static uintptr_t g_vita_data_lo, g_vita_data_hi;
+// Main managed thread stack range (recorded once in dn2cpp_runtime_init before any
+// worker thread starts) and its plain allocation counter, avoiding GCC emutls
+// (__emutls_get_address) on every main-thread managed allocation.
+static uintptr_t g_vita_main_stack_lo, g_vita_main_stack_size;
+static uint64_t g_vita_main_gc_bytes_allocated;
+
+static inline bool dn2cpp_vita_is_main_thread() noexcept
+{
+    const uintptr_t sz = g_vita_main_stack_size;
+    if (sz == 0)
+        return false;
+    char anchor;
+    return (reinterpret_cast<uintptr_t>(&anchor) - g_vita_main_stack_lo) < sz;
+}
+
+void dn2cpp_vita_data_segment(uintptr_t* lo, uintptr_t* hi)
+{
+    *lo = g_vita_data_lo;
+    *hi = g_vita_data_hi;
+}
+
+// The loaded extent [vaddr, vaddr + memsz) of the module segment holding `p`, from
+// the kernel: the SCE loader places each segment on its own, and linker symbols at
+// a segment's end are not relocated.
+static bool dn2cpp_vita_segment_of(const void* p, uintptr_t* lo, uintptr_t* hi)
+{
+    const uintptr_t a = reinterpret_cast<uintptr_t>(p);
+    SceUID modules[64];
+    SceSize count = sizeof modules / sizeof modules[0];
+    if (sceKernelGetModuleList(0xFF, modules, &count) < 0)
+        return false;
+    for (SceSize i = 0; i < count; i++)
+    {
+        SceKernelModuleInfo info;
+        std::memset(&info, 0, sizeof info);
+        info.size = sizeof info;
+        if (sceKernelGetModuleInfo(modules[i], &info) < 0)
+            continue;
+        for (const SceKernelSegmentInfo& seg : info.segments)
+        {
+            const uintptr_t base = reinterpret_cast<uintptr_t>(seg.vaddr);
+            if (seg.memsz != 0 && a >= base && a - base < seg.memsz)
+            {
+                *lo = base;
+                *hi = base + seg.memsz;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+#endif
 
 // Boehm GC is vendored under third_party/bdwgc and compiled into the runtime
 // (see gates/_common.sh::_cache_gc_obj). DN2CPP_USE_BOEHM_GC is defined by
@@ -556,6 +625,19 @@ void dn2cpp_runtime_init(Dn2CppCpuFeaturesInit initCpuFeatures)
     // The collector allocates a fraction of the live data and roots before it runs again.
     // Without a floor, a small heap would spend its time in the fixed cost of collections.
     GC_set_min_bytes_allocd(4 * 1024 * 1024);
+#ifdef __vita__
+    {
+        SceKernelThreadInfo ti;
+        std::memset(&ti, 0, sizeof ti);
+        ti.size = sizeof ti;
+        if (sceKernelGetThreadInfo(sceKernelGetThreadId(), &ti) >= 0 && ti.stack != nullptr && ti.stackSize > 0)
+        {
+            g_vita_main_gc_bytes_allocated = t_gc_bytes_allocated;
+            g_vita_main_stack_lo = reinterpret_cast<uintptr_t>(ti.stack);
+            g_vita_main_stack_size = static_cast<uintptr_t>(ti.stackSize);
+        }
+    }
+#endif
     GC_INIT();
     // Managed finalizers are unordered, but their object graphs must remain
     // readable until the body runs. Without this post-pass, no-order registration
@@ -568,6 +650,39 @@ void dn2cpp_runtime_init(Dn2CppCpuFeaturesInit initCpuFeatures)
 #elif defined(DN2CPP_GC_OWN_IMAGE_ROOTS)
     if (ownImageRoots && !dn2cpp_gc_register_own_image_roots())
         dn2cpp_fail("GC: found no writable data of the image that holds the runtime");
+#endif
+#ifdef __vita__
+    // PS Vita NOSYS builds set GC_DONT_REGISTER_MAIN_STATIC_DATA=1 so bdwgc does
+    // not probe unmapped addresses. The roots are the dn2cpp_roots section, as on
+    // wasm: every global that can hold a GC reference carries DN2CPP_GC_STATIC_ROOT.
+    // The rest of the data segment is mostly pointer-free (array-initializer blobs),
+    // and an incremental collection rescans its roots whole at every mark's end.
+    // DN2CPP_GC_DATA_SEGMENT_ROOTS=1 scans the whole loaded data segment instead.
+    // A symbol one past a segment has no relocation in the SCE table (it keeps its
+    // link address when the segment loads higher), so __stop_dn2cpp_roots must lie
+    // strictly inside the loaded segment, and the segment's end comes from the kernel.
+    {
+        extern char __start_dn2cpp_roots;
+        extern char __stop_dn2cpp_roots;
+        uintptr_t lo = 0, hi = 0;
+        if (!dn2cpp_vita_segment_of(__data_start, &lo, &hi))
+            dn2cpp_fail("GC: no loaded segment holds __data_start");
+        g_vita_data_lo = reinterpret_cast<uintptr_t>(__data_start);
+        g_vita_data_hi = hi;
+        const uintptr_t rs = reinterpret_cast<uintptr_t>(&__start_dn2cpp_roots);
+        const uintptr_t re = reinterpret_cast<uintptr_t>(&__stop_dn2cpp_roots);
+        if (!(lo <= rs && rs <= re && re < hi))
+            dn2cpp_fail("GC: the dn2cpp_roots section isn't inside the loaded data segment");
+        const bool whole = dn2cpp_env_bool("DN2CPP_GC_DATA_SEGMENT_ROOTS", false);
+        if (whole)
+            GC_add_roots(__data_start, reinterpret_cast<char*>(hi));
+        else
+            GC_add_roots(&__start_dn2cpp_roots, &__stop_dn2cpp_roots);
+        dn2cpp_diag_printf("dn2cpp: GC static roots: %s; dn2cpp_roots [%p, %p) (%u KiB), data segment [%p, %p) (%u KiB)",
+            whole ? "the data segment" : "dn2cpp_roots", reinterpret_cast<void*>(rs), reinterpret_cast<void*>(re),
+            static_cast<unsigned>((re - rs) >> 10), static_cast<void*>(__data_start), reinterpret_cast<void*>(hi),
+            static_cast<unsigned>((hi - g_vita_data_lo) >> 10));
+    }
 #endif
 #ifdef __EMSCRIPTEN__
     // bdwgc's EMSCRIPTEN arm reports an empty static-data root range
@@ -1103,11 +1218,6 @@ void dn2cpp_cctor_run_startup(void (*ensure)(), const char* type, bool propagate
     }
 }
 
-// GC.GetAllocatedBytesForCurrentThread accounting: per-thread cumulative REQUESTED
-// bytes (no granule rounding), pinned blocks included — slightly above real .NET.
-// A collector with THREAD_LOCAL_ALLOC counts the two hot allocators itself, in the
-// record it looks up anyway: a second thread-local access shows in every small object.
-static thread_local uint64_t t_gc_bytes_allocated;
 #ifndef DN2CPP_USE_BOEHM_GC
 // Process total for GC.GetTotalAllocatedBytes when Boehm's own lifetime counter
 // (GC_get_total_bytes) is not there to answer.
@@ -1116,7 +1226,14 @@ static std::atomic<uint64_t> g_gc_total_bytes_fallback;
 
 static inline void gc_account_alloc(size_t size)
 {
+#ifdef __vita__
+    if (__builtin_expect(dn2cpp_vita_is_main_thread(), 1))
+        g_vita_main_gc_bytes_allocated += size;
+    else
+        t_gc_bytes_allocated += size;
+#else
     t_gc_bytes_allocated += size;
+#endif
 #ifndef DN2CPP_USE_BOEHM_GC
     g_gc_total_bytes_fallback.fetch_add(size, std::memory_order_relaxed);
 #endif
@@ -1256,7 +1373,23 @@ void* dn2cpp_alloc_atomic(size_t size)
     return p;
 }
 
+void* dn2cpp_alloc_atomic_zero(size_t size)
+{
+    void* p = dn2cpp_alloc_atomic(size);
+    std::memset(p, 0, size);
+    return p;
+}
+
 #if defined(DN2CPP_USE_BOEHM_GC) && !defined(GC_DISABLE_INCREMENTAL)
+#if defined(DN2CPP_GC_HAS_INLINE_WRITE_BARRIER)
+#if defined(__GNUC__) || defined(__clang__)
+[[gnu::noinline, gnu::cold]]
+#endif
+void dn2cpp_gc_write_barrier_slow(void* heapAddress)
+{
+    GC_end_stubborn_change(heapAddress);
+}
+#else
 // The collector records the page of the address. A small object never leaves its page
 // and a large block is rescanned when any of its pages is recorded, so an interior
 // address needs no lookup, and recording a page outside the heap is harmless.
@@ -1265,6 +1398,7 @@ void dn2cpp_gc_write_barrier(void* heapAddress)
     if (g_gc_tracks_dirty_pages && heapAddress != nullptr)
         GC_end_stubborn_change(heapAddress);
 }
+#endif
 
 void dn2cpp_gc_write_ref_barrier(void* heapAddress, const void* referent)
 {
@@ -1288,8 +1422,8 @@ void dn2cpp_gc_memmove_refs(void* destination, const void* source, size_t bytes)
 {
     if (bytes == 0)
         return;
-    dn2cpp_memmove_release(destination, source, bytes);
     dn2cpp_gc_write_barrier_if_heap(destination);
+    dn2cpp_memmove_release(destination, source, bytes);
 }
 
 int dn2cpp_gc_kernel_write_unsafe(const void* p)
@@ -1454,6 +1588,8 @@ void* dn2cpp_native_aligned_alloc(size_t byteCount, size_t alignment)
     // (mixing the two allocator families corrupts the heap on Windows).
 #if defined(_WIN32)
     void* p = _aligned_malloc(rounded, effAlign);
+#elif defined(__vita__)
+    void* p = ::memalign(effAlign, rounded);
 #elif defined(__ANDROID__)
     // Bionic's own aligned_alloc requires API 28+; posix_memalign is available
     // from a much lower API and is freed with plain free() just like
@@ -1666,6 +1802,25 @@ Dn2CppObject* dn2cpp_finalizer_spill_pop()
     }
 }
 
+#ifdef __vita__
+// Kernel-semaphore wake-up for the Vita finalizer thread: replaces the 2 ms sleep-poll loop
+// (~1.5% of a core when idle) without introducing any user-space mutex that a GC callback could
+// contend on. Binary semaphore (maxCount=1) + seq_cst waiting flag prevents lost wakeups.
+std::atomic<int> g_finalizer_sema{-1};
+std::atomic<int> g_finalizer_waiting{0};
+
+inline void dn2cpp_finalizer_wake() noexcept
+{
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (g_finalizer_waiting.load(std::memory_order_relaxed) != 0)
+    {
+        const SceUID sema = static_cast<SceUID>(g_finalizer_sema.load(std::memory_order_acquire));
+        if (sema >= 0)
+            sceKernelSignalSema(sema, 1);
+    }
+}
+#endif
+
 void GC_CALLBACK dn2cpp_finalizer_callback(void* obj, void* /* clientData */)
 {
     // Fast path: claim a ring slot only when there is room (a CAS claim, not a
@@ -1683,6 +1838,9 @@ void GC_CALLBACK dn2cpp_finalizer_callback(void* obj, void* /* clientData */)
             // exceeds any fixed capacity, and real .NET's f-reachable queue
             // never drops or blocks.
             dn2cpp_finalizer_spill_push(static_cast<Dn2CppObject*>(obj));
+#ifdef __vita__
+            dn2cpp_finalizer_wake();
+#endif
             return;
         }
         // Release-store publishes obj: it pairs with the finalizer thread's
@@ -1692,11 +1850,14 @@ void GC_CALLBACK dn2cpp_finalizer_callback(void* obj, void* /* clientData */)
         // drained and cleared.
         if (g_finalizer_head.compare_exchange_weak(h, h + 1, std::memory_order_relaxed))
         {
-            g_finalizer_ring[h % kFinalizerRingCapacity].store(
-                static_cast<Dn2CppObject*>(obj), std::memory_order_release);
             // A pinned block is rescanned only when dirty; the release/acquire
             // pairing on the slot is unaffected.
             dn2cpp_gc_write_barrier(&g_finalizer_ring[h % kFinalizerRingCapacity]);
+            g_finalizer_ring[h % kFinalizerRingCapacity].store(
+                static_cast<Dn2CppObject*>(obj), std::memory_order_release);
+#ifdef __vita__
+            dn2cpp_finalizer_wake();
+#endif
             return;
         }
     }
@@ -2225,7 +2386,30 @@ void dn2cpp_finalizer_thread_main()
                 dn2cpp_scrub_stack();
                 ranSinceIdle = false;
             }
+#ifdef __vita__
+            const SceUID sema = static_cast<SceUID>(g_finalizer_sema.load(std::memory_order_acquire));
+            if (sema >= 0)
+            {
+                g_finalizer_waiting.store(1, std::memory_order_seq_cst);
+                // Re-check every producer condition after publishing g_finalizer_waiting=1
+                // (paired with the seq_cst fence in dn2cpp_finalizer_wake()) so no wakeup can
+                // be lost between the empty checks above and parking on the semaphore.
+                const bool has_work =
+                    slot.load(std::memory_order_acquire) != nullptr ||
+                    g_finalizer_spill_enqueued.load(std::memory_order_acquire) !=
+                        g_finalizer_spill_drained.load(std::memory_order_acquire) ||
+                    g_finalizer_stop.load(std::memory_order_acquire) != 0;
+                if (!has_work)
+                    sceKernelWaitSema(sema, 1, nullptr);
+                g_finalizer_waiting.store(0, std::memory_order_relaxed);
+            }
+            else
+            {
+                sceKernelDelayThread(2000);
+            }
+#else
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
+#endif
             continue;
         }
         // Clear the slot before running the finalizer: a wrapped producer can
@@ -2258,6 +2442,10 @@ void dn2cpp_ensure_finalizer_thread()
     std::call_once(once, [] {
         g_finalizer_ring = static_cast<std::atomic<Dn2CppObject*>*>(
             GC_MALLOC_UNCOLLECTABLE(sizeof(std::atomic<Dn2CppObject*>) * kFinalizerRingCapacity));
+#ifdef __vita__
+        const SceUID sema = sceKernelCreateSema("dn2cpp_finalizer", 0, 0, 1, nullptr);
+        g_finalizer_sema.store(static_cast<int>(sema), std::memory_order_release);
+#endif
     });
     // Manual-drain mode (Godot): no background thread — the ring is drained
     // on the calling thread via dn2cpp_gc_drain_finalizers(). The GC callback
@@ -2294,6 +2482,9 @@ int32_t dn2cpp_finalizer_quiesce(std::chrono::steady_clock::time_point deadline,
         if (g_finalizer_thread_running.load(std::memory_order_relaxed) == 0)
             return 0;
     }
+#ifdef __vita__
+    dn2cpp_finalizer_wake();
+#endif
     while (g_finalizer_exited.load(std::memory_order_acquire) == 0)
     {
         if (!infinite && std::chrono::steady_clock::now() >= deadline)
@@ -2500,6 +2691,17 @@ static void* GC_CALLBACK dn2cpp_gc_finalizer_dispatch_busy(void* result)
 }
 #endif
 
+// After an incremental slice that finished a collection: hand what it found
+// finalizable to the finalizers now (Boehm's GC_collect_a_little only decides it;
+// the callbacks otherwise wait for a later allocation).
+void dn2cpp_gc_publish_pending_finalizers()
+{
+#ifdef DN2CPP_USE_BOEHM_GC
+    if (GC_should_invoke_finalizers())
+        dn2cpp_gc_publish_finalizers();
+#endif
+}
+
 void dn2cpp_gc_collect()
 {
 #ifdef DN2CPP_USE_BOEHM_GC
@@ -2704,6 +2906,10 @@ int64_t dn2cpp_gc_get_total_memory(int32_t forceFullCollection)
 
 int64_t dn2cpp_gc_allocated_bytes_current_thread()
 {
+#ifdef __vita__
+    if (dn2cpp_vita_is_main_thread())
+        return static_cast<int64_t>(g_vita_main_gc_bytes_allocated);
+#endif
     uint64_t bytes = t_gc_bytes_allocated;
 #ifdef THREAD_LOCAL_ALLOC
     bytes += GC_get_thread_requested_bytes();
@@ -3002,8 +3208,9 @@ Dn2CppObject* dn2cpp_dependenthandle_target_and_dependent(Dn2CppDependentHandle 
     // The ephemeron read contract: the dependent is handed out only while the
     // target is still alive (a collected/nulled target yields (null, null)).
     Dn2CppObject* target = dn2cpp_dependenthandle_target(h);
-    dn2cpp_store_release(dependent, target != nullptr ? h.cell->dependent : nullptr);
+    Dn2CppObject* dep = target != nullptr ? h.cell->dependent : nullptr;
     dn2cpp_gc_write_barrier_if_heap(dependent);
+    dn2cpp_store_release(dependent, dep);
     return target;
 }
 
@@ -3241,4 +3448,196 @@ Dn2CppGCHandle dn2cpp_gchandle_from_intptr(intptr_t v)
     if (v == 0)
         dn2cpp_gchandle_throw_not_initialized(); // measured: real .NET rejects 0
     return Dn2CppGCHandle{reinterpret_cast<Dn2CppGCHandleCell*>(v)};
+}
+// ── Array type-mismatch report (Radical) ────────────────────────────────────
+// A failed reference-element store or Array.Copy pair names its type-infos and
+// where each pointer lives before the exception is raised, through the host's
+// sink (dn2cpp_set_diag_sink; stderr without one). A header that points outside
+// the module image is a heap or relocation fault, not a managed type error.
+//
+// The reporter runs on a path that may hold stale objects, so it reads type
+// metadata only inside the loaded module image, where every emitted type-info
+// lives, and bounds each read by the image's end; anything else is printed as a
+// raw address. It touches no thread-local storage (the Vita's emutls allocates
+// on a thread's first access).
+namespace
+{
+std::atomic<void (*)(int32_t, const char*)> g_diag_sink{ nullptr };
+std::atomic<uint32_t> g_array_mismatch_reports{ 0 };
+
+struct Dn2CppDiagRange
+{
+    uintptr_t lo, hi;
+};
+
+// The module image's ranges: on the Vita the text and data segments, on Windows
+// the PE image; none elsewhere (metadata is then never read).
+struct Dn2CppDiagImage
+{
+    Dn2CppDiagRange r[2]{};
+    int n = 0;
+};
+
+const Dn2CppDiagImage& dn2cpp_diag_image()
+{
+    static const Dn2CppDiagImage image = [] {
+        Dn2CppDiagImage img;
+#if defined(__vita__)
+        uintptr_t lo, hi;
+        if (dn2cpp_vita_segment_of(&dn2cpp_object_type, &lo, &hi))
+            img.r[img.n++] = { lo, hi };
+        if (dn2cpp_vita_segment_of(__data_start, &lo, &hi))
+            img.r[img.n++] = { lo, hi };
+#elif defined(_WIN32)
+        HMODULE m = nullptr;
+        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                reinterpret_cast<LPCWSTR>(&dn2cpp_object_type), &m) && m != nullptr)
+        {
+            const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(m);
+            const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(reinterpret_cast<const char*>(m) + dos->e_lfanew);
+            uintptr_t lo = reinterpret_cast<uintptr_t>(m);
+            img.r[img.n++] = { lo, lo + nt->OptionalHeader.SizeOfImage };
+        }
+#endif
+        return img;
+    }();
+    return image;
+}
+
+// Bytes readable at `p` inside the module image (0 outside it).
+size_t dn2cpp_diag_room(const void* p)
+{
+    const uintptr_t a = reinterpret_cast<uintptr_t>(p);
+    const Dn2CppDiagImage& img = dn2cpp_diag_image();
+    for (int i = 0; i < img.n; i++)
+        if (a >= img.r[i].lo && a < img.r[i].hi)
+            return static_cast<size_t>(img.r[i].hi - a);
+    return 0;
+}
+
+const char* dn2cpp_diag_region(const void* p)
+{
+    if (p == nullptr)
+        return "null";
+    if (dn2cpp_diag_room(p) != 0)
+        return "module";
+#ifdef DN2CPP_USE_BOEHM_GC
+    if (GC_base(const_cast<void*>(p)) != nullptr)
+        return "gc";
+#endif
+    return "other";
+}
+
+// The type-info at `ti` if the whole record lies in the module image, else null.
+const Dn2CppTypeInfo* dn2cpp_diag_ti(const Dn2CppTypeInfo* ti)
+{
+    return ti != nullptr && dn2cpp_diag_room(ti) >= sizeof(Dn2CppTypeInfo) ? ti : nullptr;
+}
+
+// A name in the module image, its length bounded by the image's end.
+int dn2cpp_diag_name_len(const char* s)
+{
+    size_t room = s != nullptr ? dn2cpp_diag_room(s) : 0;
+    size_t n = 0;
+    while (n < room && n < 96 && s[n] != '\0')
+        n++;
+    return static_cast<int>(n);
+}
+
+void dn2cpp_diag_type(char* out, size_t cap, const char* label, const Dn2CppTypeInfo* ti)
+{
+    const char* name = "";
+    int nameLen = 0;
+    bool closed = false;
+    if (const Dn2CppTypeInfo* t = dn2cpp_diag_ti(ti))
+    {
+        name = t->name;
+        nameLen = dn2cpp_diag_name_len(name);
+        if (nameLen == 0)
+            if (const Dn2CppTypeInfo* d = dn2cpp_diag_ti(t->genericDef))
+            {
+                name = d->name;
+                nameLen = dn2cpp_diag_name_len(name);
+                closed = nameLen != 0;
+            }
+    }
+    std::snprintf(out, cap, "%s %p (%s) '%.*s%s'", label, static_cast<const void*>(ti), dn2cpp_diag_region(ti),
+        nameLen, nameLen != 0 ? name : "", closed ? "<closed>" : "");
+}
+
+// `o` is the object the failed check just read the header of, so its header is
+// readable; what the header points at is read only through dn2cpp_diag_ti.
+void dn2cpp_diag_object(char* out, size_t cap, const char* label, const Dn2CppObject* o)
+{
+    char ty[256];
+    ty[0] = '\0';
+    const void* base = nullptr;
+    size_t size = 0;
+#ifdef DN2CPP_USE_BOEHM_GC
+    if (o != nullptr)
+    {
+        base = GC_base(const_cast<Dn2CppObject*>(o));
+        if (base != nullptr)
+            size = GC_size(const_cast<void*>(base));
+    }
+#endif
+    if (o != nullptr)
+    {
+        const Dn2CppTypeInfo* t = o->type;
+        dn2cpp_diag_type(ty, sizeof ty, "type", t);
+        const Dn2CppTypeInfo* mt = dn2cpp_diag_ti(t);
+        if (mt != nullptr && (mt->flags & DN2CPP_TF_ARRAY) != 0)
+        {
+            size_t n = std::strlen(ty);
+            dn2cpp_diag_type(ty + n, sizeof ty - n, " elem", mt->elementType);
+        }
+    }
+    std::snprintf(out, cap, "%s %p (%s, base %p, size %u) %s", label, static_cast<const void*>(o),
+        dn2cpp_diag_region(o), base, static_cast<unsigned>(size), ty);
+}
+
+void dn2cpp_diag_emit(int32_t level, const char* line)
+{
+    if (auto* sink = g_diag_sink.load(std::memory_order_acquire))
+        sink(level, line);
+    else
+        std::fprintf(stderr, "%s\n", line);
+}
+}
+
+void dn2cpp_set_diag_sink(void (*sink)(int32_t level, const char* line))
+{
+    g_diag_sink.store(sink, std::memory_order_release);
+}
+
+void dn2cpp_diag_printf(const char* fmt, ...)
+{
+    char line[512];
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(line, sizeof line, fmt, ap);
+    va_end(ap);
+    dn2cpp_diag_emit(0, line);
+}
+
+void dn2cpp_array_mismatch_report(const char* site, const Dn2CppObject* arr, const Dn2CppTypeInfo* want,
+    const Dn2CppObject* value)
+{
+    // The first 16 in full, then one in 256: a mismatch that repeats every frame
+    // must not flood the log.
+    uint32_t n = g_array_mismatch_reports.fetch_add(1, std::memory_order_relaxed);
+    if (n >= 16 && (n & 255u) != 0)
+        return;
+    char a[384], v[384], w[200];
+    dn2cpp_diag_object(a, sizeof a, "array", arr);
+    v[0] = '\0';
+    if (value != nullptr)
+        dn2cpp_diag_object(v, sizeof v, site[0] == 'c' ? "; dest" : "; value", value);
+    w[0] = '\0';
+    if (want != nullptr)
+        dn2cpp_diag_type(w, sizeof w, "; want", want);
+    char line[1200];
+    std::snprintf(line, sizeof line, "dn2cpp: array type mismatch #%u in %s: %s%s%s; gc_no %d", n + 1, site, a, v,
+        w, dn2cpp_gc_collection_count());
+    dn2cpp_diag_emit(1, line);
 }

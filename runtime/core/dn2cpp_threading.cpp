@@ -39,7 +39,9 @@
 #endif
 #include <thread>              // real OS threads (Thread, worker pool)
 #include <mutex>               // scheduler run-queue + task-completion + console locks
+#ifndef __vita__
 #include <condition_variable> // task_block sleeps until a cross-thread completion
+#endif
 #include <atomic>             // g_inflight_async_tasks, real Interlocked
 #include <deque>             // Task.Run worker-pool work queue
 #include <new>               // placement new (in-place ctor of a GC-allocated Timer)
@@ -262,14 +264,14 @@ void dn2cpp_paramthread_invoke_state(Dn2CppObject* del, Dn2CppObject* arg, Dn2Cp
 struct Dn2CppParallelJob;
 struct Dn2CppParallelHelper
 {
-    std::condition_variable wake;
+    Dn2CppBaseCondVar wake;
     Dn2CppParallelJob* job = nullptr;     // from the recruiting until the arrival
     Dn2CppParallelHelper* next = nullptr; // in g_parallel_idle or in its job's recruits
     std::thread thread;
 };
 
 static std::mutex& g_parallel_mtx = dn2cpp_never_destroyed<std::mutex>();
-static std::condition_variable& g_parallel_cv = dn2cpp_never_destroyed<std::condition_variable>(); // the quiescer waits here
+static Dn2CppBaseCondVar& g_parallel_cv = dn2cpp_never_destroyed<Dn2CppBaseCondVar>(); // the quiescer waits here
 // All guarded by g_parallel_mtx. The handles are retained for dn2cpp_runtime_quiesce.
 static std::vector<Dn2CppParallelHelper*>& g_parallel_helpers =
     dn2cpp_never_destroyed<std::vector<Dn2CppParallelHelper*>>();
@@ -367,8 +369,8 @@ DN2CPP_NOINLINE static void dn2cpp_parallel_run_chunk(Dn2CppParallelJob* job, in
             while (*pp != nullptr && (*pp)->index < i)
                 pp = &(*pp)->next;
             dn2cpp_gc_store_ref(&node->next, *pp);
-            *pp = node;
             dn2cpp_gc_write_barrier_if_heap(pp); // pp names a heap node or the stack head
+            *pp = node;
             job->excCount++;
         }
     }
@@ -1100,8 +1102,8 @@ static Dn2CppTask* dn2cpp_semaphore_waiter_link(Dn2CppTask* task, size_t offset)
 static void dn2cpp_semaphore_set_waiter_link(Dn2CppTask* task, size_t offset, Dn2CppTask* value)
 {
     auto* slot = reinterpret_cast<char*>(task) + offset;
-    std::memcpy(slot, &value, sizeof(value));
     dn2cpp_gc_write_barrier(slot);
+    std::memcpy(slot, &value, sizeof(value));
 }
 
 // Called with the semaphore mutex held. The scanned semaphore and actual managed
@@ -1945,8 +1947,11 @@ static int32_t dn2cpp_event_wait_multiple(Dn2CppArrayRef* handles, int32_t ms, b
             entry.resume();
         else
             entry.park_if_unchanged(sample);
-        auto next = Clock::now() + std::chrono::milliseconds(1);
-        std::this_thread::sleep_until(ms < 0 ? next : std::min(next, deadline));
+        auto now = Clock::now();
+        auto target = ms < 0 ? (now + std::chrono::milliseconds(1))
+                             : std::min(now + std::chrono::milliseconds(1), deadline);
+        if (target > now)
+            std::this_thread::sleep_for(target - now);
     }
 }
 

@@ -4102,9 +4102,9 @@ internal sealed partial class Compilation
         ReachUsedVirtual(ed.GetEnumerator);
         ReachUsedVirtual(ed.GetCurrent);
         ReachUsedVirtual(ed.MoveNext);
-        NoteReferencedType(ed.GetEnumerator.DeclaringClass);
-        NoteReferencedType(ed.GetCurrent.DeclaringClass);
-        NoteReferencedType(ed.MoveNext.DeclaringClass);
+        NoteTypeIdentityClosure(TypeDesc.MakeClass(ed.GetEnumerator.DeclaringClass), keepSeed: false);
+        NoteTypeIdentityClosure(TypeDesc.MakeClass(ed.GetCurrent.DeclaringClass), keepSeed: false);
+        NoteTypeIdentityClosure(TypeDesc.MakeClass(ed.MoveNext.DeclaringClass), keepSeed: false);
     }
 
     /// <summary><see cref="ReachEnumeration"/> for a lowered foreach (the Join/Concat/
@@ -4113,7 +4113,7 @@ internal sealed partial class Compilation
     {
         ReachEnumeration(ed);
         ReachUsedVirtual(ed.Dispose);
-        NoteReferencedType(ed.Dispose.DeclaringClass);
+        NoteTypeIdentityClosure(TypeDesc.MakeClass(ed.Dispose.DeclaringClass), keepSeed: false);
     }
 
     /// <summary>Resolves the non-generic <c>System.Collections.IEnumerable</c> + its
@@ -4133,7 +4133,7 @@ internal sealed partial class Compilation
         if (ge is null || ge.VtableSlot < 0)
             return null;
         ReachUsedVirtual(ge);
-        NoteReferencedType(itf);
+        NoteTypeIdentityClosure(TypeDesc.MakeClass(itf), keepSeed: false);
         return (itf, ge);
     }
 
@@ -4147,7 +4147,7 @@ internal sealed partial class Compilation
             return null;
         NoteArrayInterfaceDispatch(itf);
         ReachUsedVirtual(clone);
-        NoteReferencedType(itf);
+        NoteTypeIdentityClosure(TypeDesc.MakeClass(itf), keepSeed: false);
         return (itf, clone);
     }
 
@@ -4349,7 +4349,7 @@ internal sealed partial class Compilation
         // (Add/Insert/Remove/...) stay unreached unless the program dispatches them,
         // and an unused IList<T>.Contains doesn't drag EqualityComparer<T> in.
         foreach (var itf in cls.Interfaces)
-            NoteReferencedType(itf);
+            NoteTypeIdentityClosure(TypeDesc.MakeClass(itf), keepSeed: false);
         // Reaching happens during emit (after the initial scan), so drain the scan
         // queue now to pull in the transitive closure of the just-reached wrapper
         // members (e.g. Contains -> IndexOf -> EqualityComparer<T>); the emit fixpoint

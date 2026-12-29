@@ -635,6 +635,7 @@ internal sealed partial class Compilation
         // Objects, arrays, boxes.
         "dn2cpp_alloc(",            // objects, delegates, boxed state machines
         "dn2cpp_alloc_atomic(",     // pointer-free buffers (a span's transcoded bytes)
+        "dn2cpp_alloc_atomic_zero(", // zeroed pointer-free managed reference instances
         "dn2cpp_alloc_raw_md(",     // raw reference MD storage with recoverable ownership
         "dn2cpp_alloc_type_associated(", // RuntimeHelpers.AllocateTypeAssociatedMemory
         "dn2cpp_newarr_",           // every array-allocation variant (i4/ref/n, _t, _atomic_t)

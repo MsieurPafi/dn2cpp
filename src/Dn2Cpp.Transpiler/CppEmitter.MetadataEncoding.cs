@@ -63,30 +63,62 @@ internal sealed partial class CppEmitter
     private sealed class MetadataBlock
     {
         internal readonly int Id;
+        internal readonly int PointerBlockId;
         internal readonly Dictionary<string, ulong> PointerIndices = new(System.StringComparer.Ordinal);
         internal readonly List<string> Pointers = new();
 
-        internal MetadataBlock(int id) => Id = id;
+        internal MetadataBlock(int id, int? pointerBlockId = null)
+        {
+            Id = id;
+            PointerBlockId = pointerBlockId ?? id;
+        }
     }
 
     private MetadataBlock? _metadataRootBlock;
     private MetadataBlock? _metadataActiveBlock;
+    private MetadataBlock? _chunkPointerBlock;
+    private bool _chunkedMetadataPointers;
     private int _metadataBlockCount;
     private bool _metadataBlockOpen;
     private bool _metadataNativeRows;
+    private readonly List<int> _metadataPointerOwners = new();
     private readonly List<(string Symbol, int Size)> _metadataMethodRanges = new();
     private readonly List<(string Symbol, int Size)> _metadataCtorRanges = new();
     private readonly Dictionary<string, string[]> _metadataRecordAddresses = new(System.StringComparer.Ordinal);
 
-    private MetadataBlock NewMetadataBlock()
+    private MetadataBlock NewMetadataBlock(int? pointerBlockId = null)
     {
-        var block = new MetadataBlock(_metadataBlockCount++);
+        var block = new MetadataBlock(_metadataBlockCount++, pointerBlockId);
+        _metadataPointerOwners.Add(block.PointerBlockId);
         _metadataMethodRanges.Add(("nullptr", 0));
         _metadataCtorRanges.Add(("nullptr", 0));
         return block;
     }
 
     private MetadataBlock RootMetadataBlock => _metadataRootBlock ??= NewMetadataBlock();
+
+    internal void BeginChunkedMetadataPointers()
+    {
+        _chunkedMetadataPointers = true;
+        _chunkPointerBlock = null;
+    }
+
+    internal void FlushChunkMetadataPointers(CppOutput output)
+    {
+        if (_chunkPointerBlock is { } chunk)
+        {
+            var sb = new StringBuilder();
+            EmitMetadataPointers(sb, chunk);
+            output.AppendToCurrentMetadataChunk(sb.ToString());
+            _chunkPointerBlock = null;
+        }
+    }
+
+    internal void EndChunkedMetadataPointers(CppOutput output)
+    {
+        FlushChunkMetadataPointers(output);
+        _chunkedMetadataPointers = false;
+    }
 
     private void BeginMetadataBlock(bool native)
     {
@@ -100,7 +132,8 @@ internal sealed partial class CppEmitter
     {
         if (!_metadataBlockOpen)
             throw new InvalidOperationException("No active metadata block.");
-        if (_metadataActiveBlock is { } block)
+        // A chunk's shared pointer pool is written when the chunk is flushed.
+        if (!_chunkedMetadataPointers && _metadataActiveBlock is { } block)
             EmitMetadataPointers(sb, block);
         _metadataActiveBlock = null;
         _metadataBlockOpen = false;
@@ -134,7 +167,7 @@ internal sealed partial class CppEmitter
                 sb.AppendLine($"extern const uint8_t {ctors.Symbol}[{ctors.Size}];");
         sb.AppendLine("const void* const dn2cpp_metadata_blocks[] = {");
         for (int i = 0; i < _metadataBlockCount; i++)
-            sb.AppendLine($"    md_ptr_{i},");
+            sb.AppendLine($"    md_ptr_{_metadataPointerOwners[i]},");
         sb.AppendLine("};");
         sb.AppendLine($"const std::size_t dn2cpp_metadata_block_count = {_metadataBlockCount};");
         EmitMetadataImage(sb);
@@ -227,7 +260,27 @@ internal sealed partial class CppEmitter
         }
         // An owner that emits only shared or native rows needs no registry slot.
         var root = RootMetadataBlock;
-        MetadataBlock block = useRootBlock || !_metadataBlockOpen ? root : _metadataActiveBlock ??= NewMetadataBlock();
+        // A registered extent proves its records live as long as the image; the
+        // runtime publishes invoke plans only for records inside one.
+        var ranges = extent switch
+        {
+            MetadataExtent.Methods => _metadataMethodRanges,
+            MetadataExtent.Constructors => _metadataCtorRanges,
+            _ => null,
+        };
+        MetadataBlock block;
+        MetadataBlock pointerPool;
+        if (useRootBlock || !_metadataBlockOpen)
+            block = pointerPool = root;
+        else if (_chunkedMetadataPointers)
+        {
+            // One pointer pool per metadata chunk; a block of its own only where a
+            // method or constructor table needs its registered extent.
+            pointerPool = _chunkPointerBlock ??= NewMetadataBlock();
+            block = ranges is not null ? (_metadataActiveBlock ??= NewMetadataBlock(pointerPool.Id)) : pointerPool;
+        }
+        else
+            block = pointerPool = _metadataActiveBlock ??= NewMetadataBlock();
         var bytes = new List<byte>();
         var addresses = new string[rows.Count];
         string recordSymbol = "md_record_" + symbol;
@@ -275,11 +328,11 @@ internal sealed partial class CppEmitter
                 else if (value.Pointer is { } reference)
                 {
                     reference = MetadataPointer(reference);
-                    if (!block.PointerIndices.TryGetValue(reference, out encoded))
+                    if (!pointerPool.PointerIndices.TryGetValue(reference, out encoded))
                     {
-                        encoded = (ulong)block.Pointers.Count + 1;
-                        block.Pointers.Add(reference);
-                        block.PointerIndices[reference] = encoded;
+                        encoded = (ulong)pointerPool.Pointers.Count + 1;
+                        pointerPool.Pointers.Add(reference);
+                        pointerPool.PointerIndices[reference] = encoded;
                     }
                 }
                 if (encoded == 0 && !value.Present)
@@ -304,17 +357,9 @@ internal sealed partial class CppEmitter
             bytes.AddRange(payload);
             while (bytes.Count - start < totalLength)
                 bytes.Add(0);
-            ValidateMetadataRow(rowType, symbol, rowIndex, row, block, bytes, start);
+            ValidateMetadataRow(rowType, symbol, rowIndex, row, block.Id, pointerPool, bytes, start);
         }
         _metadataRecordAddresses[symbol] = addresses;
-        // A registered extent proves its records live as long as the image; the
-        // runtime publishes invoke plans only for records inside one.
-        var ranges = extent switch
-        {
-            MetadataExtent.Methods => _metadataMethodRanges,
-            MetadataExtent.Constructors => _metadataCtorRanges,
-            _ => null,
-        };
         if (ranges is not null)
         {
             if (ranges[block.Id].Size != 0)

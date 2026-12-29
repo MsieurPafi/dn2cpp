@@ -1283,6 +1283,23 @@ GC_API void GC_CALL GC_init(void)
 #       else
           if (manual_vdb_allowed) {
               GC_manual_vdb = TRUE;
+#             if CPP_LOG_HBLKSIZE == 12 && LOG_PHT_ENTRIES == 18 \
+                 && (!defined(THREADS) || defined(HAVE_LOCKFREE_AO_OR))
+                GC_STATIC_ASSERT(sizeof(GC_word) == sizeof(void *));
+#               ifdef AO_HAVE_store_release
+                  AO_store_release((volatile AO_t *)&GC_manual_vdb_dirty_pages,
+                                   (AO_t)(volatile GC_word *)GC_dirty_pages);
+#               else
+                  GC_manual_vdb_dirty_pages = (volatile GC_word *)GC_dirty_pages;
+#               endif
+#             else
+#               ifdef AO_HAVE_store_release
+                  AO_store_release((volatile AO_t *)&GC_manual_vdb_dirty_pages,
+                                   (AO_t)1);
+#               else
+                  GC_manual_vdb_dirty_pages = (volatile GC_word *)(GC_word)1;
+#               endif
+#             endif
               GC_incremental = TRUE;
           } else
 #       endif
@@ -1424,6 +1441,23 @@ GC_API void GC_CALL GC_enable_incremental(void)
              && !defined(REDIRECT_MALLOC_IN_HEADER) && !defined(SMALL_CONFIG)
             if (manual_vdb_allowed) {
               GC_manual_vdb = TRUE;
+#             if CPP_LOG_HBLKSIZE == 12 && LOG_PHT_ENTRIES == 18 \
+                 && (!defined(THREADS) || defined(HAVE_LOCKFREE_AO_OR))
+                GC_STATIC_ASSERT(sizeof(GC_word) == sizeof(void *));
+#               ifdef AO_HAVE_store_release
+                  AO_store_release((volatile AO_t *)&GC_manual_vdb_dirty_pages,
+                                   (AO_t)(volatile GC_word *)GC_dirty_pages);
+#               else
+                  GC_manual_vdb_dirty_pages = (volatile GC_word *)GC_dirty_pages;
+#               endif
+#             else
+#               ifdef AO_HAVE_store_release
+                  AO_store_release((volatile AO_t *)&GC_manual_vdb_dirty_pages,
+                                   (AO_t)1);
+#               else
+                  GC_manual_vdb_dirty_pages = (volatile GC_word *)(GC_word)1;
+#               endif
+#             endif
               GC_incremental = TRUE;
             } else
 #         endif

@@ -877,6 +877,7 @@ internal static class CppTypes
         // the two Of arms agree, whereas the stack kind is arm-divergent (a loaded
         // Class-kind RuntimeTypeHandle is IsValueType -> Struct above).
         TypeKind.External when t.ExternalName == "System.RuntimeTypeHandle" => StackKind.Ptr,
+        TypeKind.External when t.ExternalName == "System.RuntimeFieldHandle" => StackKind.Ptr,
         TypeKind.External when t.ExternalName == "System.TypedReference" => StackKind.Struct,
         // ParallelLoopResult lives in the optional Parallel facade, so a CoreLib-only
         // transpile sees an External TypeRef. Its special C++ mapping is still a by-value

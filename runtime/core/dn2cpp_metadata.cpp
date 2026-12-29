@@ -269,9 +269,42 @@ const void* dn2cpp_metadata_at(const void* table, Dn2CppMetadataKind kind,
             dn2cpp_throw_invalid_operation();
         return metadata_index(table, metadata_native_stride(table, kind, stride), index);
     }
-    auto* record = metadata_subtract(table, 1);
-    for (std::size_t i = 0; i < index; i++)
+    // Packed tables are variable-length; without a cursor, table[0..N-1] loops walk O(N^2) records
+    // (hundreds of thousands of hops on types with hundreds of generic method instantiations like GameObject).
+    // A small thread-local cursor cache (4 slots for nested walks) keeps sequential and repeated lookups O(1).
+    struct PackedCursor
+    {
+        const void* table = nullptr;
+        std::size_t index = 0;
+        const uint8_t* record = nullptr;
+    };
+    static thread_local PackedCursor cursors[4]{};
+    static thread_local uint8_t nextEvict = 0;
+
+    int hitSlot = -1;
+    std::size_t startIdx = 0;
+    const uint8_t* record = metadata_subtract(table, 1);
+    for (int s = 0; s < 4; s++)
+    {
+        if (cursors[s].table == table)
+        {
+            hitSlot = s;
+            if (cursors[s].index <= index)
+            {
+                startIdx = cursors[s].index;
+                record = cursors[s].record;
+            }
+            break;
+        }
+    }
+    for (std::size_t i = startIdx; i < index; i++)
         record = metadata_next_packed_record(record);
+    if (hitSlot < 0)
+    {
+        hitSlot = nextEvict;
+        nextEvict = static_cast<uint8_t>((nextEvict + 1) & 3);
+    }
+    cursors[hitSlot] = { table, index, record };
     return metadata_add(record, 1);
 }
 
@@ -456,5 +489,83 @@ void dn2cpp_metadata_decode(void* destination, Dn2CppMetadataKind kind, const vo
         method->attrs = access_flags(method->ilAttrs)
             | ((method->ilAttrs & 0x800) != 0 ? DN2CPP_MTHA_SPECIALNAME : 0)
             | (method->genericParamCount != 0 ? DN2CPP_MTHA_GENERIC : 0);
+    }
+}
+
+void dn2cpp_metadata_method_name_vtable(const void* handle, const char*& outName, int32_t& outVtableSlot)
+{
+    outName = nullptr;
+    outVtableSlot = 0;
+    if (handle == nullptr)
+        return;
+    if ((reinterpret_cast<uintptr_t>(handle) & 1) == 0)
+    {
+        if (dn2cpp_metadata_is_method_delta(handle))
+        {
+            const auto* delta = static_cast<const Dn2CppMethodDelta*>(handle);
+            dn2cpp_metadata_method_name_vtable(delta->original.identity(), outName, outVtableSlot);
+            return;
+        }
+        const auto* m = static_cast<const Dn2CppMethodInfo*>(handle);
+        outName = m->name;
+        outVtableSlot = m->vtableSlot;
+        return;
+    }
+    // The fields dn2cpp_metadata_decode reads for a method's name (0), vtableSlot (6)
+    // and shared shape (14), decoded by the same rules; the other fields are skipped.
+    const auto* record = metadata_subtract(handle, 1);
+    auto* cursor = record;
+    uint64_t block = read_unsigned(cursor);
+    uint64_t length = read_unsigned(cursor);
+    if (length < static_cast<uint64_t>(cursor - record) || (length & 1) != 0)
+        dn2cpp_throw_invalid_operation();
+    const auto* end = metadata_add(record, length);
+    const Dn2CppMetadataBlock* localBlock = nullptr;
+    if (block == UINT64_MAX)
+    {
+        uint64_t backwards = read_unsigned(cursor, end);
+        localBlock = reinterpret_cast<const Dn2CppMetadataBlock*>(metadata_subtract(record, backwards));
+    }
+    else if (block >= dn2cpp_metadata_block_count)
+        dn2cpp_throw_invalid_operation();
+    uint64_t presence = read_unsigned(cursor, end);
+    const void* pointers = localBlock != nullptr ? localBlock->pointers : dn2cpp_metadata_blocks[block];
+    const auto* text = localBlock == nullptr ? dn2cpp_metadata_image.text : nullptr;
+    for (std::size_t i = 0; i <= 14; i++)
+    {
+        if ((presence & (uint64_t(1) << i)) == 0)
+            continue;
+        uint64_t value = read_unsigned(cursor, end);
+        if (i == 0 && value != 0)
+        {
+            if (text != nullptr && text->nameOffsets != nullptr)
+            {
+                if (value > text->nameCount)
+                    dn2cpp_throw_invalid_operation();
+                outName = text->names + text->nameOffsets[value - 1];
+            }
+            else
+            {
+                const auto* slot = metadata_index(pointers, sizeof(void*), value - 1);
+                std::memcpy(&outName, slot, sizeof(outName));
+            }
+        }
+        else if (i == 6)
+        {
+            if (value > UINT32_MAX)
+                dn2cpp_throw_invalid_operation();
+            outVtableSlot = static_cast<int32_t>((value >> 1) ^ (uint64_t(0) - (value & 1)));
+        }
+        else if (i == 14 && (value & 1) != 0 && localBlock == nullptr)
+        {
+            if (value > UINT32_MAX || text == nullptr || (value >> 1) >= text->methodShapeCount)
+                dn2cpp_throw_invalid_operation();
+            const auto& shape = text->methodShapes[value >> 1];
+            uint32_t name = shape.nameAndModifierFlag >> 1;
+            if (name == 0 || name > text->nameCount)
+                dn2cpp_throw_invalid_operation();
+            outName = text->names + text->nameOffsets[name - 1];
+            outVtableSlot = shape.vtableSlot;
+        }
     }
 }
