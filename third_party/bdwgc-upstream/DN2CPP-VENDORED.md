@@ -20,6 +20,18 @@ suspected.
   !defined(__clang__)` arm implementing the `GC_BUILTIN_ATOMIC` subset with
   `_Interlocked*` intrinsics: real MSVC (`cl.exe`) has no `__atomic_*` /
   `__GCC_ATOMIC_*` builtins, which the GNU/Clang arm below it relies on.
+- `alloc.c`, `allchblk.c`, `malloc.c` and `include/private/gc_priv.h` add the
+  opt-in `GC_LARGE_REGIONS=<bytes>` for heaps with a fixed ceiling. Objects of
+  that size or more get heap sections of their own, sized to fit, which smaller
+  objects enter only once the heap cannot grow for them (a leftover under a
+  quarter of the threshold stays open to them). At most 128 separate sections
+  are recorded, adjacent ones counting as one; later ones are ordinary heap.
+  The heap collects before it expands, also in incremental mode, and collects
+  twice before the first allocation failure. A request that got two sections
+  accepts a black-listed page. `GC_LARGE_GET_MEM=<function>` names the source of
+  those sections: `struct hblk *f(size_t bytes)`, zero-filled, NULL on refusal,
+  called with the GC lock held. Without the define the behavior is unchanged.
+
 - `allchblk.c` keeps a free block on the list of its size when the memory for
   its new block headers is refused. Upstream drops it while still marked free,
   and the next merge with a neighbor corrupts the free lists.

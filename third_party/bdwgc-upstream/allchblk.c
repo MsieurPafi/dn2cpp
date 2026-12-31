@@ -365,6 +365,75 @@ STATIC struct hblk * GC_free_block_ending_at(struct hblk *h)
     return 0;
 }
 
+#ifdef GC_LARGE_REGIONS
+/* Heap sections obtained for objects of GC_LARGE_REGIONS bytes or more.   */
+/* Smaller requests keep out of them until the heap can't grow: on a       */
+/* fixed-memory target one small object left in a freed multi-megabyte     */
+/* block makes that block useless for the next large object.               */
+# define MAX_LARGE_REGIONS 128
+  STATIC struct { word start, end; } GC_large_regions[MAX_LARGE_REGIONS];
+  STATIC unsigned GC_n_large_regions = 0;
+  GC_INNER GC_bool GC_heap_is_capped = FALSE;
+
+  GC_INNER void GC_note_large_region(ptr_t start, size_t bytes)
+  {
+    unsigned i;
+
+    GC_ASSERT(I_HOLD_LOCK());
+    /* Sections often follow each other: extend a region then. */
+    for (i = 0; i < GC_n_large_regions; i++) {
+      if (GC_large_regions[i].end == (word)start) {
+        GC_large_regions[i].end += bytes;
+        return;
+      }
+      if (GC_large_regions[i].start == (word)start + bytes) {
+        GC_large_regions[i].start = (word)start;
+        return;
+      }
+    }
+    if (GC_n_large_regions < MAX_LARGE_REGIONS) {
+      GC_large_regions[GC_n_large_regions].start = (word)start;
+      GC_large_regions[GC_n_large_regions].end = (word)start + bytes;
+      GC_n_large_regions++;
+    }
+  }
+
+  STATIC GC_bool GC_in_large_region(struct hblk *h)
+  {
+    unsigned i;
+
+    for (i = 0; i < GC_n_large_regions; i++) {
+      if ((word)h >= GC_large_regions[i].start
+          && (word)h < GC_large_regions[i].end)
+        return TRUE;
+    }
+    return FALSE;
+  }
+
+  /* A free block across a region's edge would take small objects' pages  */
+  /* for a large section, or the reverse.                                 */
+# define SAME_REGION_KIND(h1, h2) \
+                (GC_in_large_region(h1) == GC_in_large_region(h2))
+
+  /* Whether a request of needed bytes must leave the free block h, of     */
+  /* avail bytes, to larger ones.                                          */
+# define KEPT_FOR_LARGE(h, avail, needed) \
+                ((avail) >= GC_LARGE_REGIONS / 4 \
+                 && (needed) < GC_LARGE_REGIONS && !GC_heap_is_capped \
+                 && GC_in_large_region(h))
+
+  /* A large section is sized to fit, so one black-listed page rejects it. */
+  /* Once a request got two of them, take the page: asking on would fill   */
+  /* the memory with sections that hold nothing.                           */
+  GC_INNER unsigned GC_large_section_added = 0;
+# define ACCEPT_BLACK_LISTED(sz) \
+                (GC_large_section_added > 1 && (sz) >= (signed_word)GC_LARGE_REGIONS)
+#else
+# define SAME_REGION_KIND(h1, h2) TRUE
+# define KEPT_FOR_LARGE(h, avail, needed) FALSE
+# define ACCEPT_BLACK_LISTED(sz) FALSE
+#endif /* GC_LARGE_REGIONS */
+
 /* Add hhdr to the appropriate free list.               */
 /* We maintain individual free lists sorted by address. */
 STATIC void GC_add_to_fl(struct hblk *h, hdr *hhdr)
@@ -378,9 +447,11 @@ STATIC void GC_add_to_fl(struct hblk *h, hdr *hhdr)
       hdr * prevhdr = HDR(prev);
 
       GC_ASSERT(nexthdr == 0 || !HBLK_IS_FREE(nexthdr)
+                || !SAME_REGION_KIND(h, next)
                 || (GC_heapsize & SIGNB) != 0);
                 /* In the last case, blocks may be too large to merge. */
       GC_ASSERT(prev == 0 || !HBLK_IS_FREE(prevhdr)
+                || !SAME_REGION_KIND(prev, h)
                 || (GC_heapsize & SIGNB) != 0);
 #   endif
     GC_ASSERT(((hhdr -> hb_sz) & (HBLKSIZE-1)) == 0);
@@ -775,6 +846,7 @@ GC_allochblk_nth(size_t sz, int kind, unsigned flags, int n, int may_split)
             GET_HDR(hbp, hhdr); /* set hhdr value */
             size_avail = (signed_word)hhdr->hb_sz;
             if (size_avail < size_needed) continue;
+            if (KEPT_FOR_LARGE(hbp, size_avail, size_needed)) continue;
             if (size_avail != size_needed) {
               if (!may_split) continue;
               /* If the next heap block is obviously better, go on.     */
@@ -788,6 +860,7 @@ GC_allochblk_nth(size_t sz, int kind, unsigned flags, int n, int may_split)
                 next_size = (signed_word)(thishdr -> hb_sz);
                 if (next_size < size_avail
                     && next_size >= size_needed
+                    && !KEPT_FOR_LARGE(thishbp, next_size, size_needed)
                     && !GC_is_black_listed(thishbp, (word)size_needed)) {
                     continue;
                 }
@@ -835,9 +908,10 @@ GC_allochblk_nth(size_t sz, int kind, unsigned flags, int n, int may_split)
                       /* be on the wrong free list.                     */
                   }
                 }
-              } else if (size_needed > (signed_word)BL_LIMIT
-                         && orig_avail - size_needed
-                            > (signed_word)BL_LIMIT) {
+              } else if ((size_needed > (signed_word)BL_LIMIT
+                          && orig_avail - size_needed
+                             > (signed_word)BL_LIMIT)
+                         || ACCEPT_BLACK_LISTED(size_needed)) {
                 /* Punt, since anything else risks unreasonable heap growth. */
                 if (++GC_large_alloc_warn_suppressed
                     >= GC_large_alloc_warn_interval) {
@@ -988,6 +1062,7 @@ GC_INNER void GC_freehblk(struct hblk *hbp)
     prev = GC_free_block_ending_at(hbp);
     /* Coalesce with successor, if possible */
       if(0 != nexthdr && HBLK_IS_FREE(nexthdr) && IS_MAPPED(nexthdr)
+         && SAME_REGION_KIND(hbp, next)
          && (signed_word)(hhdr -> hb_sz + nexthdr -> hb_sz) > 0
          /* no overflow */) {
         GC_remove_from_fl(nexthdr);
@@ -997,7 +1072,7 @@ GC_INNER void GC_freehblk(struct hblk *hbp)
     /* Coalesce with predecessor, if possible. */
       if (prev /* != NULL */) { /* CPPCHECK */
         prevhdr = HDR(prev);
-        if (IS_MAPPED(prevhdr)
+        if (IS_MAPPED(prevhdr) && SAME_REGION_KIND(prev, hbp)
             && (signed_word)(hhdr -> hb_sz + prevhdr -> hb_sz) > 0) {
           GC_remove_from_fl(prevhdr);
           prevhdr -> hb_sz += hhdr -> hb_sz;

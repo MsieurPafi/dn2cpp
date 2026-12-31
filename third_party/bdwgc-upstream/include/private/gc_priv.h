@@ -2284,6 +2284,18 @@ GC_INNER void GC_freehblk(struct hblk * p);
                                 /* as invalid.                          */
 
 /*  Miscellaneous GC routines.  */
+#ifdef GC_LARGE_REGIONS
+  GC_INNER void GC_note_large_region(ptr_t start, size_t bytes);
+                        /* Tell the block allocator that a heap section */
+                        /* is kept for objects of GC_LARGE_REGIONS      */
+                        /* bytes or more.                               */
+  GC_EXTERN GC_bool GC_heap_is_capped;
+                        /* The heap can't grow for a small object: they */
+                        /* may use the large ones' sections.            */
+  GC_EXTERN unsigned GC_large_section_added;
+                        /* Sections the current request has got.        */
+#endif
+
 GC_INNER GC_bool GC_expand_hp_inner(word n);
 GC_INNER void GC_start_reclaim(GC_bool abort_if_found);
                                 /* Restore unmarked objects to free     */

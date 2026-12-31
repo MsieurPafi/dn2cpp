@@ -1527,7 +1527,12 @@ GC_API void GC_CALL GC_set_max_heap_size(GC_word n)
     GC_max_heapsize = n;
 }
 
-GC_word GC_max_retries = 0;
+#ifdef GC_LARGE_REGIONS
+  /* The heap has a fixed ceiling: collect before giving up. */
+  GC_word GC_max_retries = 2;
+#else
+  GC_word GC_max_retries = 0;
+#endif
 
 GC_INNER void GC_scratch_recycle_inner(void *ptr, size_t bytes)
 {
@@ -1554,6 +1559,16 @@ GC_INNER void GC_scratch_recycle_inner(void *ptr, size_t bytes)
 /* internally, but may also be invoked from GC_expand_hp by the user.   */
 /* The argument is in units of HBLKSIZE (tiny values are rounded up).   */
 /* Returns FALSE on failure.                                            */
+#ifdef GC_LARGE_REGIONS
+  /* Where the sections of large objects come from. */
+# ifndef GC_LARGE_GET_MEM
+#   define GC_LARGE_GET_MEM(bytes) GET_MEM(bytes)
+# else
+    extern struct hblk *GC_LARGE_GET_MEM(size_t bytes);
+# endif
+  STATIC GC_bool GC_expanding_for_large = FALSE;
+#endif
+
 GC_INNER GC_bool GC_expand_hp_inner(word n)
 {
     size_t bytes;
@@ -1571,7 +1586,16 @@ GC_INNER GC_bool GC_expand_hp_inner(word n)
         /* Exceeded self-imposed limit */
         return(FALSE);
     }
-    space = GET_MEM(bytes);
+#   ifdef GC_LARGE_REGIONS
+      if (GC_expanding_for_large) {
+        space = GC_LARGE_GET_MEM(bytes);
+        if (space != NULL) {
+          GC_note_large_region((ptr_t)space, bytes);
+          GC_large_section_added++;
+        }
+      } else
+#   endif
+    /* else */ space = GET_MEM(bytes);
     if (EXPECT(NULL == space, FALSE)) {
         WARN("Failed to expand heap by %" WARN_PRIuPTR " KiB\n", bytes >> 10);
         return(FALSE);
@@ -1671,17 +1695,35 @@ GC_INNER GC_bool GC_collect_or_expand(word needed_blocks,
 {
     GC_bool gc_not_stopped = TRUE;
     word blocks_to_get;
+    GC_bool expanded;
+#   ifdef GC_LARGE_REGIONS
+      GC_bool large;
+#   endif
     IF_CANCEL(int cancel_state;)
 
     GC_ASSERT(I_HOLD_LOCK());
     DISABLE_CANCEL(cancel_state);
-    if (!GC_incremental && !GC_dont_gc &&
+#   ifdef GC_LARGE_REGIONS
+      /* Incremental marking alone expands the heap at every shortage.     */
+      /* Under a fixed ceiling that leaves free blocks everywhere and no   */
+      /* room for a large section, so collect first in that mode too.      */
+      large = needed_blocks >= divHBLKSZ(GC_LARGE_REGIONS);
+#   else
+#     define large FALSE
+#   endif
+#   ifdef GC_LARGE_REGIONS
+#     define COLLECT_BEFORE_EXPAND TRUE
+#   else
+#     define COLLECT_BEFORE_EXPAND (!GC_incremental)
+#   endif
+    if (COLLECT_BEFORE_EXPAND && !GC_dont_gc &&
         ((GC_dont_expand && GC_bytes_allocd > 0)
          || (GC_fo_entries > last_fo_entries
              && (last_bytes_finalized | GC_bytes_finalized) != 0
              && (GC_fo_entries - last_fo_entries)
                 * GC_allocd_bytes_per_finalizer > GC_bytes_allocd)
-         || GC_should_collect())) {
+         || GC_should_collect()
+         || (large && GC_bytes_allocd >= needed_blocks * HBLKSIZE))) {
       /* Try to do a full collection using 'default' stop_func (unless  */
       /* nothing has been allocated since the latest collection or heap */
       /* expansion is disabled).                                        */
@@ -1722,9 +1764,32 @@ GC_INNER GC_bool GC_collect_or_expand(word needed_blocks,
         blocks_to_get = divHBLKSZ(GC_WORD_MAX);
     }
 
-    if (!GC_expand_hp_inner(blocks_to_get)
-        && (blocks_to_get == needed_blocks
-            || !GC_expand_hp_inner(needed_blocks))) {
+#   ifdef GC_LARGE_REGIONS
+      if (large) {
+        blocks_to_get = needed_blocks;
+      } else if (blocks_to_get > divHBLKSZ(8 * (word)GC_LARGE_REGIONS)) {
+        /* Short steps: what small objects take, large ones can't have.     */
+        blocks_to_get = divHBLKSZ(8 * (word)GC_LARGE_REGIONS);
+        if (blocks_to_get < needed_blocks) blocks_to_get = needed_blocks;
+      }
+      GC_expanding_for_large = large;
+#   endif
+    expanded = GC_expand_hp_inner(blocks_to_get);
+#   ifdef GC_LARGE_REGIONS
+      if (!expanded && !large && !GC_heap_is_capped) {
+        /* The usual step is refused: open the large sections now.  The     */
+        /* last pages of the system go to block headers, without which no   */
+        /* free block can be split.                                         */
+        GC_heap_is_capped = TRUE;
+        expanded = TRUE; /* search again */
+      }
+#   endif
+    if (!expanded && blocks_to_get != needed_blocks)
+      expanded = GC_expand_hp_inner(needed_blocks);
+#   ifdef GC_LARGE_REGIONS
+      GC_expanding_for_large = FALSE;
+#   endif
+    if (!expanded) {
       if (gc_not_stopped == FALSE) {
         /* Don't increment GC_fail_count here (and no warning).     */
         GC_gcollect_inner();

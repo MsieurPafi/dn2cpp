@@ -67,6 +67,9 @@ GC_INNER ptr_t GC_alloc_large(size_t lb, int k, unsigned flags)
         h = GC_allochblk(lb, k, flags);
         retry = TRUE;
     }
+#   ifdef GC_LARGE_REGIONS
+      GC_large_section_added = 0;
+#   endif
     if (h == 0) {
         result = 0;
     } else {
