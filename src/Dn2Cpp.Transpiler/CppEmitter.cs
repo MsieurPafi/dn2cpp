@@ -9171,7 +9171,18 @@ internal sealed partial class CppEmitter
         // what the union measures. So a size that leans on the pointer width must be
         // written in sizeof(void*), or the struct is a 64-bit size on a 32-bit target and
         // a copy of it walks off the end of the ABI's storage.
-        var size = PointerWidth.Model(ExplicitLayoutExtent(cls, fields, PointerWidth.Bytes64).Size,
+        // A 32-bit CoreLib carries explicit layouts only a 32-bit target can represent
+        // (MethodTable's pointers at offset 36). Emit those at the narrow width and let the
+        // C++ compiler refuse a 64-bit build of them.
+        ModeledSize size;
+        if (TryExplicitLayoutSize(cls, fields, PointerWidth.Bytes64) is null
+            && TryExplicitLayoutSize(cls, fields, PointerWidth.Bytes32) is { } narrowOnly)
+        {
+            sb.AppendLine($"    static_assert(sizeof(void*) == 4, \"{cls.FullName}: 32-bit layout\");");
+            size = PointerWidth.Model(narrowOnly, narrowOnly);
+        }
+        else
+            size = PointerWidth.Model(ExplicitLayoutExtent(cls, fields, PointerWidth.Bytes64).Size,
                                       TryExplicitLayoutSize(cls, fields, PointerWidth.Bytes32));
         // The narrow reading refused the shape, so there is no second number to select
         // between and nothing here to degrade to — a field-bearing type must get a body.
