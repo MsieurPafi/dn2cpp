@@ -37,6 +37,7 @@ namespace WeakReferences
             LocalCallArgumentSubset.Program.__GateEntry();
             WeakHandleStoreSubset.Program.__GateEntry();
             Console.WriteLine($"static root after collection: {StaticRootSubset.Probe.SurvivesCollection()}");
+            ConditionalWeakTableSubset.Program.DependentHandleReads();
         }
     }
 }

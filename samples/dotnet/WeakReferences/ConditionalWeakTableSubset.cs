@@ -1,4 +1,5 @@
 using System;
+using System.Runtime;
 using System.Runtime.CompilerServices;
 
 namespace ConditionalWeakTableSubset
@@ -81,6 +82,34 @@ namespace ConditionalWeakTableSubset
 
             GC.KeepAlive(keys);
             GC.KeepAlive(values);
+        }
+
+        // The public reads refuse an unallocated handle; the table above uses the unchecked ones.
+        internal static void DependentHandleReads()
+        {
+            var key = new object();
+            var value = new Payload(7);
+            var handle = Bind(key, value);
+            Console.WriteLine("dependent handle: " + ReferenceEquals(handle.Target, key) + " "
+                + ReferenceEquals(handle.Dependent, value));
+            handle.Dispose();
+            Console.WriteLine("dependent handle disposed: " + Refuses(handle, false) + " " + Refuses(handle, true)
+                + ", default: " + Refuses(default, false) + " " + Refuses(default, true));
+            GC.KeepAlive(key);
+        }
+
+        private static DependentHandle Bind(object key, object value) => new DependentHandle(key, value);
+
+        private static string Refuses(DependentHandle handle, bool dependent)
+        {
+            try
+            {
+                return (dependent ? handle.Dependent : handle.Target) == null ? "null" : "value";
+            }
+            catch (InvalidOperationException)
+            {
+                return "refused";
+            }
         }
 
         private static void Churn()

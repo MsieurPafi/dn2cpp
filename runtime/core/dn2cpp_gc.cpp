@@ -3198,6 +3198,13 @@ int32_t dn2cpp_dependenthandle_is_allocated(Dn2CppDependentHandle h)
     return h.cell != nullptr ? 1 : 0;
 }
 
+Dn2CppDependentHandle dn2cpp_dependenthandle_require(Dn2CppDependentHandle h)
+{
+    if (h.cell == nullptr)
+        dn2cpp_throw_invalid_operation();
+    return h;
+}
+
 Dn2CppObject* dn2cpp_dependenthandle_target(Dn2CppDependentHandle h)
 {
     return h.cell == nullptr ? nullptr : dn2cpp_gchandle_internal_get(h.cell->targetWeak);

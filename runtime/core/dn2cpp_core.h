@@ -10162,6 +10162,8 @@ struct Dn2CppDependentHandle
 };
 Dn2CppDependentHandle dn2cpp_dependenthandle_alloc(Dn2CppObject* target, Dn2CppObject* dependent);
 int32_t dn2cpp_dependenthandle_is_allocated(Dn2CppDependentHandle h);
+// The handle itself, or InvalidOperationException when it is not allocated.
+Dn2CppDependentHandle dn2cpp_dependenthandle_require(Dn2CppDependentHandle h);
 Dn2CppObject* dn2cpp_dependenthandle_target(Dn2CppDependentHandle h);
 Dn2CppObject* dn2cpp_dependenthandle_target_and_dependent(Dn2CppDependentHandle h, Dn2CppObject** dependent);
 void dn2cpp_dependenthandle_set_target_null(Dn2CppDependentHandle h);

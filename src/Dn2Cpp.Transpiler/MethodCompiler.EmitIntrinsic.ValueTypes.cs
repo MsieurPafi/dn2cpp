@@ -2646,6 +2646,23 @@ internal sealed partial class MethodCompiler
                 Push(StackKind.Ref, "Dn2CppObject*", t);
                 return true;
             }
+            // object? Target / object? Dependent — the public reads refuse an unallocated handle.
+            case "get_Target" when ps.Length == 0:
+            {
+                var r = Pop();
+                Push(StackKind.Ref, "Dn2CppObject*",
+                    $"dn2cpp_dependenthandle_target(dn2cpp_dependenthandle_require({DHVal(r)}))");
+                return true;
+            }
+            case "get_Dependent" when ps.Length == 0:
+            {
+                var r = Pop();
+                string t = NewTemp("Dn2CppObject*");
+                Emit($"{t} = nullptr; dn2cpp_dependenthandle_target_and_dependent("
+                    + $"dn2cpp_dependenthandle_require({DHVal(r)}), &{t});");
+                Push(StackKind.Ref, "Dn2CppObject*", t);
+                return true;
+            }
             // void UnsafeSetTargetToNull() — CWT's Remove: retire the entry without
             // freeing the cell (the container's resize/finalizer disposes it later).
             case "UnsafeSetTargetToNull" when ps.Length == 0:
