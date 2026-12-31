@@ -20,8 +20,14 @@ suspected.
   !defined(__clang__)` arm implementing the `GC_BUILTIN_ATOMIC` subset with
   `_Interlocked*` intrinsics: real MSVC (`cl.exe`) has no `__atomic_*` /
   `__GCC_ATOMIC_*` builtins, which the GNU/Clang arm below it relies on.
-  Every other file in this tree is byte-identical to the 8.2.8 release
-  tarball.
+- `allchblk.c` keeps a free block on the list of its size when the memory for
+  its new block headers is refused. Upstream drops it while still marked free,
+  and the next merge with a neighbor corrupts the free lists.
+
+- `alloc.c`, `mark.c`, `misc.c`, `os_dep.c` and `include/private/gc_priv.h`
+  also carry Radical's changes (see `LICENSE.radical` at the repository root).
+
+Every other file in this tree is byte-identical to the 8.2.8 release tarball.
 
 ## How it is built
 
@@ -77,5 +83,5 @@ verbatim copy of the "Copyright & Warranty" section of the upstream
 
 1. Download the new release tarball and replace this tree with the same subset
    (root `*.c`, `extra/gc.c`, `include/`, the license/attribution files).
-2. Reapply the MSVC atomics modification above.
+2. Reapply the local modifications above.
 3. Update the version and confirmed flags if upstream changes them.

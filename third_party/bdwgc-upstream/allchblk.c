@@ -595,15 +595,19 @@ STATIC struct hblk * GC_get_first_part(struct hblk *h, hdr *hhdr,
     hdr * rest_hdr;
 
     GC_ASSERT((total_size & (HBLKSIZE-1)) == 0);
-    GC_remove_from_fl_at(hhdr, index);
-    if (total_size == bytes) return h;
+    if (total_size == bytes) {
+        GC_remove_from_fl_at(hhdr, index);
+        return h;
+    }
     rest = (struct hblk *)((word)h + bytes);
     rest_hdr = GC_install_header(rest);
     if (0 == rest_hdr) {
-        /* FIXME: This is likely to be very bad news ... */
-        WARN("Header allocation failed: dropping block\n", 0);
+        /* Leave h on its free list: a block marked free but on no list */
+        /* corrupts the lists once a neighbor is freed and merged.      */
+        WARN("Header allocation failed: block not split\n", 0);
         return(0);
     }
+    GC_remove_from_fl_at(hhdr, index);
     rest_hdr -> hb_sz = total_size - bytes;
     rest_hdr -> hb_flags = 0;
 #   ifdef GC_ASSERTIONS
@@ -657,6 +661,17 @@ STATIC void GC_split_block(struct hblk *h, hdr *hhdr, struct hblk *n,
     hhdr -> hb_sz = h_size;
     GC_add_to_fl(h, hhdr);
     nhdr -> hb_flags |= FREE_BLK;
+}
+
+/* Put the free block h, now on the given list, on the list of its size, */
+/* merged with its free neighbors.  GC_split_block does neither, since   */
+/* its caller is to allocate the block; use this if that fails.          */
+STATIC void GC_refile_free_block(struct hblk *h, hdr *hhdr, int index)
+{
+    GC_remove_from_fl_at(hhdr, index);
+    GC_large_free_bytes -= hhdr -> hb_sz;
+    hhdr -> hb_flags = 0; /* no longer free */
+    GC_freehblk(h);
 }
 
 STATIC struct hblk *
@@ -889,21 +904,31 @@ GC_allochblk_nth(size_t sz, int kind, unsigned flags, int n, int may_split)
 #               endif
                 /* hbp may be on the wrong freelist; the parameter n    */
                 /* is important.                                        */
-                hbp = GC_get_first_part(hbp, hhdr, size_needed, n);
+                /* Add it to map of valid blocks, while a failure can   */
+                /* still leave the block free.                          */
+                if (!GC_install_counts(hbp, (word)size_needed)) {
+                  GC_refile_free_block(hbp, hhdr, n);
+                  return(0);
+                }
+                {
+                  struct hblk *whole = hbp;
+
+                  hbp = GC_get_first_part(hbp, hhdr, size_needed, n);
+                  if (0 == hbp) {
+                    GC_remove_counts(whole, (word)size_needed);
+                    GC_refile_free_block(whole, hhdr, n);
+                  }
+                }
                 break;
             }
         }
 
     if (0 == hbp) return 0;
 
-    /* Add it to map of valid blocks */
-        if (!GC_install_counts(hbp, (word)size_needed)) return(0);
-        /* This leaks memory under very rare conditions. */
-
     /* Set up header */
         if (!setup_header(hhdr, hbp, sz, kind, flags)) {
             GC_remove_counts(hbp, (word)size_needed);
-            return(0); /* ditto */
+            return(0); /* This leaks memory under very rare conditions. */
         }
 #   ifndef GC_DISABLE_INCREMENTAL
         /* Notify virtual dirty bit implementation that we are about to */
