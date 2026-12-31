@@ -973,7 +973,7 @@ struct Dn2CppCctorRun
     std::thread::id owner;
     Dn2CppCctorRun* next;
 };
-static std::mutex& g_cctor_mtx = dn2cpp_never_destroyed<std::mutex>();
+static Dn2CppMutex& g_cctor_mtx = dn2cpp_never_destroyed<Dn2CppMutex>();
 static Dn2CppWaitCondition& g_cctor_cv = dn2cpp_never_destroyed<Dn2CppWaitCondition>();
 static Dn2CppCctorRun* g_cctor_running = nullptr; // guarded by g_cctor_mtx
 
@@ -1098,7 +1098,7 @@ static Dn2CppCctorFailure* dn2cpp_cctor_find_failure(const std::atomic<int8_t>* 
 
 static void dn2cpp_cctor_unlink(Dn2CppCctorRun* node, Dn2CppCctorFailure* failure)
 {
-    std::lock_guard<std::mutex> lk(g_cctor_mtx);
+    std::lock_guard<Dn2CppMutex> lk(g_cctor_mtx);
     for (Dn2CppCctorRun** pp = &g_cctor_running; *pp != nullptr; pp = &(*pp)->next)
     {
         if (*pp == node)
@@ -1131,7 +1131,7 @@ void dn2cpp_cctor_run_once(std::atomic<int8_t>* flag, void (*body)(), const char
 void dn2cpp_cctor_run_once(std::atomic<int8_t>* flag, void (*body)(void*), void* argument, const char* typeName)
 {
     const std::thread::id self = std::this_thread::get_id();
-    std::unique_lock<std::mutex> lk(g_cctor_mtx);
+    std::unique_lock<Dn2CppMutex> lk(g_cctor_mtx);
     bool failed = false;
     Dn2CppObject* failure = nullptr;
     {
@@ -1283,9 +1283,9 @@ std::vector<RawMdRange>& raw_md_ranges()
     return ranges;
 }
 
-std::mutex& raw_md_mutex()
+Dn2CppMutex& raw_md_mutex()
 {
-    static auto& mutex = dn2cpp_never_destroyed<std::mutex>();
+    static auto& mutex = dn2cpp_never_destroyed<Dn2CppMutex>();
     return mutex;
 }
 #endif
@@ -1304,7 +1304,7 @@ void* dn2cpp_alloc_raw_md(size_t size)
 #ifndef DN2CPP_USE_BOEHM_GC
     try
     {
-        std::lock_guard<std::mutex> lock(raw_md_mutex());
+        std::lock_guard<Dn2CppMutex> lock(raw_md_mutex());
         auto& ranges = raw_md_ranges();
         uintptr_t start = reinterpret_cast<uintptr_t>(p);
         auto it = std::lower_bound(ranges.begin(), ranges.end(), start,
@@ -1330,7 +1330,7 @@ Dn2CppMDArray* dn2cpp_raw_md_owner(const void* slot)
         return nullptr;
     return static_cast<Dn2CppMDArray*>(owner);
 #else
-    std::lock_guard<std::mutex> lock(raw_md_mutex());
+    std::lock_guard<Dn2CppMutex> lock(raw_md_mutex());
     auto& ranges = raw_md_ranges();
     uintptr_t address = reinterpret_cast<uintptr_t>(slot);
     auto it = std::upper_bound(ranges.begin(), ranges.end(), address,
@@ -1707,7 +1707,7 @@ thread_local bool t_on_finalizer_thread = false;
 // already cleared. The same-thread reentrancy guard below stays a
 // thread_local checked *before* this lock, so a Finalize() body that drains
 // again returns instead of self-deadlocking.
-std::mutex& g_finalizer_drain_mtx = dn2cpp_never_destroyed<std::mutex>();
+Dn2CppMutex& g_finalizer_drain_mtx = dn2cpp_never_destroyed<Dn2CppMutex>();
 // In manual mode the runtime owns every Boehm invocation. Enter a scope before
 // dequeue, not at callback entry, so shutdown can also join that publication gap.
 // Ordinary callers can still dispatch concurrently, preserving Wait's snapshot.
@@ -1737,7 +1737,7 @@ struct Dn2CppFinalizerSpillChunk
     uint32_t drained; // consumed entries (consumer end)
     Dn2CppObject* objs[kFinalizerSpillChunkEntries];
 };
-std::mutex& g_finalizer_spill_mtx = dn2cpp_never_destroyed<std::mutex>();
+Dn2CppMutex& g_finalizer_spill_mtx = dn2cpp_never_destroyed<Dn2CppMutex>();
 Dn2CppFinalizerSpillChunk* g_finalizer_spill_head = nullptr; // oldest, consumed first
 Dn2CppFinalizerSpillChunk* g_finalizer_spill_tail = nullptr; // newest, appended to
 // Enqueued/drained counts mirror the ring's head/tail so
@@ -1748,7 +1748,7 @@ std::atomic<uint64_t> g_finalizer_spill_drained{0};
 
 void dn2cpp_finalizer_spill_push(Dn2CppObject* obj)
 {
-    std::lock_guard<std::mutex> lock(g_finalizer_spill_mtx);
+    std::lock_guard<Dn2CppMutex> lock(g_finalizer_spill_mtx);
     Dn2CppFinalizerSpillChunk* c = g_finalizer_spill_tail;
     if (c == nullptr || c->count == kFinalizerSpillChunkEntries)
     {
@@ -1779,7 +1779,7 @@ void dn2cpp_finalizer_spill_push(Dn2CppObject* obj)
 // malloc/GC_add_roots at every push/pop interleave.
 Dn2CppObject* dn2cpp_finalizer_spill_pop()
 {
-    std::lock_guard<std::mutex> lock(g_finalizer_spill_mtx);
+    std::lock_guard<Dn2CppMutex> lock(g_finalizer_spill_mtx);
     for (;;)
     {
         Dn2CppFinalizerSpillChunk* c = g_finalizer_spill_head;
@@ -1912,7 +1912,7 @@ struct Dn2CppSuppressChunk
     Dn2CppSuppressChunk* next;
     Dn2CppSuppressSlot slots[kSuppressChunkEntries];
 };
-std::mutex& g_suppress_mtx = dn2cpp_never_destroyed<std::mutex>();
+Dn2CppMutex& g_suppress_mtx = dn2cpp_never_destroyed<Dn2CppMutex>();
 Dn2CppSuppressChunk* g_suppress_head = nullptr;
 // Upper bound on occupied slots — an in-flight suppress holds a transient +1,
 // and the collector clears a slot without telling us, so this only falls back
@@ -2245,7 +2245,7 @@ DN2CPP_NOINLINE void dn2cpp_run_finalizer_body(Dn2CppObject* obj)
         g_suppress_probes.fetch_add(1, std::memory_order_relaxed);
         // The body must NOT run under this lock: a Finalize calling
         // SuppressFinalize(this) takes the same, non-recursive, mutex.
-        std::lock_guard<std::mutex> lock(g_suppress_mtx);
+        std::lock_guard<Dn2CppMutex> lock(g_suppress_mtx);
         bool restore = false;
         if (dn2cpp_suppress_set_take_locked(obj, &restore))
         {
@@ -2336,7 +2336,7 @@ DN2CPP_NOINLINE void dn2cpp_scrub_stack()
 // unloading the library. The running flag is double-checked because
 // dn2cpp_ensure_finalizer_thread runs on every finalizable allocation — the
 // common already-running case must stay a single atomic load.
-std::mutex& g_finalizer_thread_mtx = dn2cpp_never_destroyed<std::mutex>();
+Dn2CppMutex& g_finalizer_thread_mtx = dn2cpp_never_destroyed<Dn2CppMutex>();
 std::thread& g_finalizer_thread = dn2cpp_never_destroyed<std::thread>();
 std::atomic<int> g_finalizer_thread_running{0};
 std::atomic<int> g_finalizer_stop{0};
@@ -2457,7 +2457,7 @@ void dn2cpp_ensure_finalizer_thread()
         return;
     // The spawn is not part of the call_once: after a quiesce joined the
     // thread, the next finalizable allocation must be able to start it again.
-    std::lock_guard<std::mutex> lk(g_finalizer_thread_mtx);
+    std::lock_guard<Dn2CppMutex> lk(g_finalizer_thread_mtx);
     if (g_finalizer_thread_running.load(std::memory_order_relaxed) != 0
         || g_finalizer_stop.load(std::memory_order_relaxed) != 0)
         return;
@@ -2475,7 +2475,7 @@ void dn2cpp_ensure_finalizer_thread()
 int32_t dn2cpp_finalizer_quiesce(std::chrono::steady_clock::time_point deadline, bool infinite)
 {
     {
-        std::lock_guard<std::mutex> lk(g_finalizer_thread_mtx);
+        std::lock_guard<Dn2CppMutex> lk(g_finalizer_thread_mtx);
         // A deadline callback may allocate after this worker exits. Do not
         // allow that allocation to respawn it during the remaining quiesce.
         g_finalizer_stop.store(1, std::memory_order_release);
@@ -2495,7 +2495,7 @@ int32_t dn2cpp_finalizer_quiesce(std::chrono::steady_clock::time_point deadline,
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     g_finalizer_thread.join();
-    std::lock_guard<std::mutex> lk(g_finalizer_thread_mtx);
+    std::lock_guard<Dn2CppMutex> lk(g_finalizer_thread_mtx);
     g_finalizer_exited.store(0, std::memory_order_relaxed);
     g_finalizer_thread_running.store(0, std::memory_order_release);
     return 1;
@@ -2506,8 +2506,8 @@ int32_t dn2cpp_finalizer_quiesce(std::chrono::steady_clock::time_point deadline,
 int32_t dn2cpp_runtime_quiesce(int32_t timeout_ms)
 {
     // Serialize whole quiesces: two callers joining the same handles is UB.
-    static std::mutex& mtx = dn2cpp_never_destroyed<std::mutex>();
-    std::lock_guard<std::mutex> lk(mtx);
+    static Dn2CppMutex& mtx = dn2cpp_never_destroyed<Dn2CppMutex>();
+    std::lock_guard<Dn2CppMutex> lk(mtx);
     bool infinite = timeout_ms < 0;
     auto deadline = std::chrono::steady_clock::now()
         + std::chrono::milliseconds(infinite ? 0 : timeout_ms);
@@ -2566,7 +2566,7 @@ void dn2cpp_gc_suppress_finalize(Dn2CppObject* obj)
     void* oldData = nullptr;
     // Under the set's lock, because the unregister is what the record MEANS: a
     // consumer that reads the set between the two sees an object with neither.
-    std::lock_guard<std::mutex> lock(g_suppress_mtx);
+    std::lock_guard<Dn2CppMutex> lock(g_suppress_mtx);
     // Raise the bound BEFORE the registrar edit: a drain that read zero then
     // predates this whole critical section. A transient over-count is legal —
     // the bound is an upper bound by contract.
@@ -2760,7 +2760,7 @@ static void dn2cpp_gc_drain_finalizers_impl(bool shutdown)
     // which also gives its WaitForPendingFinalizers caller the completion
     // guarantee it came for. The head/tail snapshot happens under the lock so
     // it observes the previous drainer's progress.
-    std::lock_guard<std::mutex> drainLock(g_finalizer_drain_mtx);
+    std::lock_guard<Dn2CppMutex> drainLock(g_finalizer_drain_mtx);
 
     if (shutdown)
     {
@@ -3039,7 +3039,7 @@ void* dn2cpp_weakcell_read_locked(void* p)
 #endif
 // Weak mutations must unlink, replace and relink as one operation. Strong
 // slot reads and writes take the same lock as InternalCompareExchange.
-std::mutex& g_internal_handle_mtx = dn2cpp_never_destroyed<std::mutex>();
+Dn2CppMutex& g_internal_handle_mtx = dn2cpp_never_destroyed<Dn2CppMutex>();
 
 Dn2CppObject* dn2cpp_weakcell_read(const Dn2CppHandleSlot* cell)
 {
@@ -3130,7 +3130,7 @@ Dn2CppObject* dn2cpp_gchandle_internal_get(intptr_t handle)
         return nullptr;
     if (dn2cpp_handle_is_weak(cell->kind))
         return dn2cpp_weakcell_read(cell);
-    std::lock_guard<std::mutex> lk(g_internal_handle_mtx);
+    std::lock_guard<Dn2CppMutex> lk(g_internal_handle_mtx);
     return cell->target;
 }
 
@@ -3149,7 +3149,7 @@ void dn2cpp_gchandle_internal_set(intptr_t handle, Dn2CppObject* target)
 {
     if (handle == 0)
         return;
-    std::lock_guard<std::mutex> lk(g_internal_handle_mtx);
+    std::lock_guard<Dn2CppMutex> lk(g_internal_handle_mtx);
     dn2cpp_handle_slot_set_locked(reinterpret_cast<Dn2CppHandleSlot*>(handle), target);
 }
 
@@ -3160,7 +3160,7 @@ void dn2cpp_gchandle_internal_free(intptr_t handle)
         return;
     if (dn2cpp_handle_is_weak(cell->kind))
     {
-        std::lock_guard<std::mutex> lk(g_internal_handle_mtx);
+        std::lock_guard<Dn2CppMutex> lk(g_internal_handle_mtx);
         dn2cpp_weakcell_unlink(cell);
         cell->hiddenTarget = 0;
     }
@@ -3173,7 +3173,7 @@ Dn2CppObject* dn2cpp_gchandle_internal_compare_exchange(intptr_t handle, Dn2CppO
     auto* cell = reinterpret_cast<Dn2CppHandleSlot*>(handle);
     if (cell == nullptr)
         return nullptr;
-    std::lock_guard<std::mutex> lk(g_internal_handle_mtx);
+    std::lock_guard<Dn2CppMutex> lk(g_internal_handle_mtx);
     Dn2CppObject* prev = dn2cpp_handle_is_weak(cell->kind) ? dn2cpp_weakcell_read(cell) : cell->target;
     if (prev == oldValue)
         dn2cpp_handle_slot_set_locked(cell, value);
@@ -3286,7 +3286,7 @@ namespace
 // root anything. The mutex also serializes the freed-state check-and-clear so a
 // double Free through two copies cannot push one cell twice.
 Dn2CppGCHandleCell* g_gchandle_cell_pool = nullptr;
-std::mutex& g_gchandle_pool_mtx = dn2cpp_never_destroyed<std::mutex>();
+Dn2CppMutex& g_gchandle_pool_mtx = dn2cpp_never_destroyed<Dn2CppMutex>();
 
 // Real .NET's exact wording, thrown for every operation on a
 // zeroed/never-allocated handle and for FromIntPtr(0).
@@ -3325,7 +3325,7 @@ void dn2cpp_gchandle_cell_release(Dn2CppGCHandleCell* cell)
     intptr_t weak = 0;
     Dn2CppHandleKind kind;
     {
-        std::lock_guard<std::mutex> lk(g_gchandle_pool_mtx);
+        std::lock_guard<Dn2CppMutex> lk(g_gchandle_pool_mtx);
         kind = cell->kind;
         if (kind == Dn2CppHandleKind::Released)
             return;
@@ -3344,7 +3344,7 @@ void dn2cpp_gchandle_cell_release(Dn2CppGCHandleCell* cell)
 static Dn2CppGCHandleCell* dn2cpp_gchandle_cell_take()
 {
     {
-        std::lock_guard<std::mutex> lk(g_gchandle_pool_mtx);
+        std::lock_guard<Dn2CppMutex> lk(g_gchandle_pool_mtx);
         if (Dn2CppGCHandleCell* cell = g_gchandle_cell_pool)
         {
             g_gchandle_cell_pool = static_cast<Dn2CppGCHandleCell*>(cell->dataAddr);

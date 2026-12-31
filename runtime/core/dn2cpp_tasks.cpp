@@ -134,7 +134,7 @@ static int32_t dn2cpp_task_next_id()
 
 static void dn2cpp_vts_arm(Dn2CppTask* t);
 
-static std::mutex& g_task_mtx = dn2cpp_never_destroyed<std::mutex>();
+static Dn2CppMutex& g_task_mtx = dn2cpp_never_destroyed<Dn2CppMutex>();
 static Dn2CppWaitCondition& g_task_completed = dn2cpp_never_destroyed<Dn2CppWaitCondition>();
 static uint32_t g_task_completion_waiters; // protected by g_task_mtx
 
@@ -191,7 +191,7 @@ static Dn2CppObject* dn2cpp_task_holder_for_observation(Dn2CppTask* task)
         return nullptr;
     if (auto* holder = task->exceptionHolder.load(std::memory_order_acquire))
         return holder;
-    std::lock_guard<std::mutex> lock(g_task_mtx);
+    std::lock_guard<Dn2CppMutex> lock(g_task_mtx);
     auto* holder = task->exceptionHolder.load(std::memory_order_relaxed);
     if (holder == nullptr)
         task->nativeFaultObserved = true;
@@ -218,7 +218,7 @@ void dn2cpp_task_add_exception(Dn2CppTask* task, Dn2CppObject* exception, int32_
             bool publish = false;
             bool observed = false;
             {
-                std::lock_guard<std::mutex> lock(g_task_mtx);
+                std::lock_guard<Dn2CppMutex> lock(g_task_mtx);
                 holder = task->exceptionHolder.load(std::memory_order_relaxed);
                 if (holder == nullptr)
                 {
@@ -382,7 +382,7 @@ static bool dn2cpp_task_mark_started_locked(Dn2CppTask* task)
 int32_t dn2cpp_task_mark_started(Dn2CppTask* task)
 {
     dn2cpp_null_check(task);
-    std::lock_guard<std::mutex> lock(g_task_mtx);
+    std::lock_guard<Dn2CppMutex> lock(g_task_mtx);
     return dn2cpp_task_mark_started_locked(task);
 }
 
@@ -429,7 +429,7 @@ void dn2cpp_task_dispose(Dn2CppTask* task)
     Dn2CppObject* handle = nullptr;
     bool pending;
     {
-        std::lock_guard<std::mutex> lock(g_task_mtx);
+        std::lock_guard<Dn2CppMutex> lock(g_task_mtx);
         pending = task->status.load(std::memory_order_acquire) == DN2CPP_TASK_PENDING;
         if (!pending && task->disposed >= 0)
         {
@@ -450,7 +450,7 @@ Dn2CppObject* dn2cpp_task_async_wait_handle(Dn2CppTask* task)
     Dn2CppObject* handle;
     bool disposed;
     {
-        std::lock_guard<std::mutex> lock(g_task_mtx);
+        std::lock_guard<Dn2CppMutex> lock(g_task_mtx);
         disposed = task->disposed > 0;
         handle = task->completionWaitHandle;
     }
@@ -462,7 +462,7 @@ Dn2CppObject* dn2cpp_task_async_wait_handle(Dn2CppTask* task)
         dn2cpp_vts_arm(task);
     Dn2CppObject* candidate = dn2cpp_task_event_new();
     {
-        std::lock_guard<std::mutex> lock(g_task_mtx);
+        std::lock_guard<Dn2CppMutex> lock(g_task_mtx);
         disposed = task->disposed > 0;
         handle = task->completionWaitHandle;
         if (!disposed && handle == nullptr)
@@ -608,7 +608,7 @@ Dn2CppTask** dn2cpp_task_default_result_field(const Dn2CppTypeInfo* taskType)
     // type, independent of the small-integer and Boolean FromResult caches.
     struct Entry { const Dn2CppTypeInfo* type; Dn2CppTask* task; Entry* next; };
     static DN2CPP_GC_STATIC_ROOT Entry* entries = nullptr;
-    std::lock_guard<std::mutex> lock(g_task_mtx);
+    std::lock_guard<Dn2CppMutex> lock(g_task_mtx);
     for (auto* entry = entries; entry != nullptr; entry = entry->next)
         if (entry->type == taskType)
             return &entry->task;
@@ -625,7 +625,7 @@ Dn2CppTaskFactory* dn2cpp_default_task_factory(const Dn2CppTypeInfo* type)
     // The root mirrors the static backing field on each closed Task<TResult>.
     struct Entry : Dn2CppTaskFactory { Entry* next; };
     static DN2CPP_GC_STATIC_ROOT Entry* factories = nullptr;
-    std::lock_guard<std::mutex> lock(g_task_mtx);
+    std::lock_guard<Dn2CppMutex> lock(g_task_mtx);
     for (auto* entry = factories; entry != nullptr; entry = entry->next)
         if (entry->type == type)
             return entry;
@@ -886,7 +886,7 @@ struct Dn2CppScheduler
     Dn2CppBaseCondVar pool_cv;
     bool pool_asleep = false;            // guarded by g_pool_mtx: listed in g_pool_sleepers
     bool pool_item_left = false;         // guarded by g_pool_mtx: woken for an item another worker left
-    std::mutex mtx;                      // guards continuation and timer lists
+    Dn2CppMutex mtx;                      // guards continuation and timer lists
     Dn2CppWaitCondition cv;              // task_block waits here
 };
 
@@ -916,7 +916,7 @@ struct Dn2CppTimedTaskWait
     {
         if (s->clock == nullptr)
             s->clock = &origin;
-        std::lock_guard<std::mutex> lock(g_task_mtx);
+        std::lock_guard<Dn2CppMutex> lock(g_task_mtx);
         auto& head = dn2cpp_timed_wait_bucket(t);
         next = head;
         head = this;
@@ -924,7 +924,7 @@ struct Dn2CppTimedTaskWait
 
     ~Dn2CppTimedTaskWait()
     {
-        std::lock_guard<std::mutex> lock(g_task_mtx);
+        std::lock_guard<Dn2CppMutex> lock(g_task_mtx);
         auto** waiter = &dn2cpp_timed_wait_bucket(task);
         while (*waiter != this)
             waiter = &(*waiter)->next;
@@ -958,7 +958,7 @@ static thread_local Dn2CppScheduler* t_sched_ptr = nullptr;
 // has to wake the waiters itself. Schedulers are immortal (see t_sched_ptr's note), so
 // the list only ever grows and holds no dangling entry. The registry lock is a LEAF: the
 // waker copies the list under it, releases it, and only then touches any s->mtx.
-static std::mutex& g_sched_registry_mtx = dn2cpp_never_destroyed<std::mutex>();
+static Dn2CppMutex& g_sched_registry_mtx = dn2cpp_never_destroyed<Dn2CppMutex>();
 static std::vector<Dn2CppScheduler*>& g_sched_registry =
     dn2cpp_never_destroyed<std::vector<Dn2CppScheduler*>>();
 
@@ -967,7 +967,7 @@ static Dn2CppScheduler* dn2cpp_sched_self()
     if (t_sched_ptr == nullptr)
     {
         t_sched_ptr = new Dn2CppScheduler();
-        std::lock_guard<std::mutex> lk(g_sched_registry_mtx);
+        std::lock_guard<Dn2CppMutex> lk(g_sched_registry_mtx);
         g_sched_registry.push_back(t_sched_ptr);
     }
     return t_sched_ptr;
@@ -984,19 +984,19 @@ static void dn2cpp_sched_wake_all(Dn2CppScheduler* except = nullptr)
 {
     std::vector<Dn2CppScheduler*> snapshot;
     {
-        std::lock_guard<std::mutex> lk(g_sched_registry_mtx);
+        std::lock_guard<Dn2CppMutex> lk(g_sched_registry_mtx);
         snapshot = g_sched_registry;
     }
     for (Dn2CppScheduler* s : snapshot)
     {
         if (s == except)
             continue;
-        { std::lock_guard<std::mutex> lk(s->mtx); }
+        { std::lock_guard<Dn2CppMutex> lk(s->mtx); }
         s->cv.recheck();
     }
 }
 
-static std::mutex& g_entry_mtx = dn2cpp_never_destroyed<std::mutex>();
+static Dn2CppMutex& g_entry_mtx = dn2cpp_never_destroyed<Dn2CppMutex>();
 static Dn2CppBaseCondVar& g_entry_cv = dn2cpp_never_destroyed<Dn2CppBaseCondVar>();
 static Dn2CppTaskEntryScope* g_entries;
 static thread_local Dn2CppTaskEntryScope* t_entry = nullptr;
@@ -1009,7 +1009,7 @@ Dn2CppTaskEntryScope::~Dn2CppTaskEntryScope()
     if (t_entry != this)
         return;
     {
-        std::lock_guard<std::mutex> lock(g_entry_mtx);
+        std::lock_guard<Dn2CppMutex> lock(g_entry_mtx);
         auto** entry = &g_entries;
         while (*entry != this)
             entry = &(*entry)->next;
@@ -1025,9 +1025,9 @@ bool dn2cpp_on_entry_thread()
     return t_entry != nullptr;
 }
 
-void dn2cpp_entry_wait(const void* condition, std::unique_lock<std::mutex>& resource)
+void dn2cpp_entry_wait(const void* condition, std::unique_lock<Dn2CppMutex>& resource)
 {
-    std::unique_lock<std::mutex> lock(g_entry_mtx);
+    std::unique_lock<Dn2CppMutex> lock(g_entry_mtx);
     bool newlyParked = t_entry->waitingOn == nullptr;
     if (newlyParked)
         g_parked_entries.fetch_add(1, std::memory_order_release);
@@ -1049,7 +1049,7 @@ void dn2cpp_entry_wait(const void* condition, std::unique_lock<std::mutex>& reso
 
 void dn2cpp_entry_resume()
 {
-    std::lock_guard<std::mutex> lock(g_entry_mtx);
+    std::lock_guard<Dn2CppMutex> lock(g_entry_mtx);
     if (t_entry->waitingOn != nullptr)
     {
         t_entry->waitingOn = nullptr;
@@ -1062,7 +1062,7 @@ void dn2cpp_entry_notify(const void* condition, bool runnable)
     bool polling = runnable && g_entry_pollers.load(std::memory_order_acquire) != 0;
     if (!polling && g_parked_entries.load(std::memory_order_acquire) == 0)
         return;
-    std::lock_guard<std::mutex> lock(g_entry_mtx);
+    std::lock_guard<Dn2CppMutex> lock(g_entry_mtx);
     if (polling)
         ++g_entry_poll_generation;
     for (auto* entry = g_entries; entry != nullptr; entry = entry->next)
@@ -1099,7 +1099,7 @@ uint64_t Dn2CppEntryPollingWait::sample() const
 {
     if (!observing)
         return 0;
-    std::lock_guard<std::mutex> lock(g_entry_mtx);
+    std::lock_guard<Dn2CppMutex> lock(g_entry_mtx);
     return g_entry_poll_generation;
 }
 
@@ -1108,7 +1108,7 @@ void Dn2CppEntryPollingWait::park_if_unchanged(uint64_t sample) const
     if (!observing)
         return;
     {
-        std::lock_guard<std::mutex> lock(g_entry_mtx);
+        std::lock_guard<Dn2CppMutex> lock(g_entry_mtx);
         if (t_entry->waitingOn != nullptr || sample != g_entry_poll_generation)
             return;
         t_entry->waitingOn = &g_entry_poll_generation;
@@ -1131,7 +1131,7 @@ void dn2cpp_entry_poll_changed()
 bool dn2cpp_scheduler_has_work()
 {
     Dn2CppScheduler* s = dn2cpp_sched_self();
-    std::lock_guard<std::mutex> lock(s->mtx);
+    std::lock_guard<Dn2CppMutex> lock(s->mtx);
     return s->head != nullptr || s->timers != nullptr;
 }
 
@@ -1193,7 +1193,7 @@ Dn2CppTaskEntryScope::Dn2CppTaskEntryScope()
     if (t_entry != nullptr || t_on_user_thread || t_on_timer_thread
         || (t_sched_ptr != nullptr && t_sched_ptr->pool_worker))
         return;
-    std::lock_guard<std::mutex> lock(g_entry_mtx);
+    std::lock_guard<Dn2CppMutex> lock(g_entry_mtx);
     next = g_entries;
     g_entries = this;
     t_entry = this;
@@ -1205,7 +1205,7 @@ static bool dn2cpp_task_settler_exists()
 {
     // A thread started by the entry can take over before it parks. Conversely,
     // a settling thread can wake the entry and immediately leave its counter.
-    std::lock_guard<std::mutex> lock(g_entry_mtx);
+    std::lock_guard<Dn2CppMutex> lock(g_entry_mtx);
     for (auto* entry = g_entries; entry != nullptr; entry = entry->next)
         if (entry != t_entry && entry->waitingOn == nullptr)
         {
@@ -1270,14 +1270,14 @@ void dn2cpp_timer_principal_mark_self()
 // every timer entry is therefore also linked into one of these doubly-linked lists
 // (their heads are `static`, and the static data segment IS scanned) and unlinked when
 // it is consumed. The shared mutex is a leaf. Never acquire another lock under it.
-static std::mutex& g_sched_pending_mtx = dn2cpp_never_destroyed<std::mutex>();
+static Dn2CppMutex& g_sched_pending_mtx = dn2cpp_never_destroyed<Dn2CppMutex>();
 static DN2CPP_GC_STATIC_ROOT Dn2CppCont* g_pending_conts = nullptr;
 static DN2CPP_GC_STATIC_ROOT Dn2CppTimer* g_pending_timers = nullptr;
 
 template<auto& Head, class Node>
 static void dn2cpp_pending_link(Node* node)
 {
-    std::lock_guard<std::mutex> lk(g_sched_pending_mtx);
+    std::lock_guard<Dn2CppMutex> lk(g_sched_pending_mtx);
     node->gcprev = nullptr;
     dn2cpp_gc_store_ref(&node->gcnext, Head);
     if (Head != nullptr)
@@ -1288,7 +1288,7 @@ static void dn2cpp_pending_link(Node* node)
 template<auto& Head, class Node>
 static void dn2cpp_pending_unlink(Node* node)
 {
-    std::lock_guard<std::mutex> lk(g_sched_pending_mtx);
+    std::lock_guard<Dn2CppMutex> lk(g_sched_pending_mtx);
     if (node->gcprev != nullptr)
         dn2cpp_gc_store_ref(&node->gcprev->gcnext, node->gcnext);
     else
@@ -1450,7 +1450,7 @@ static void dn2cpp_sched_enqueue(Dn2CppScheduler* s, Dn2CppCont* c)
         // the no-op to another worker and leaving Result asleep on its own cv.
         if (c->fn == &dn2cpp_noop_cont)
         {
-            std::lock_guard<std::mutex> lk(s->mtx);
+            std::lock_guard<Dn2CppMutex> lk(s->mtx);
             s->cv.notify_one();
             return;
         }
@@ -1463,7 +1463,7 @@ static void dn2cpp_sched_enqueue(Dn2CppScheduler* s, Dn2CppCont* c)
     dn2cpp_pending_link<g_pending_conts>(c); // rooted before the queue makes it poppable
     bool wakePool, offer;
     {
-        std::unique_lock<std::mutex> lk(s->mtx);
+        std::unique_lock<Dn2CppMutex> lk(s->mtx);
         if (s->pool_stopped)
         {
             // Another worker can finish an antecedent during quiesce.
@@ -1522,7 +1522,7 @@ static bool dn2cpp_sched_run_one()
     Dn2CppScheduler* s = dn2cpp_sched_self();
     Dn2CppCont* c;
     {
-        std::lock_guard<std::mutex> lk(s->mtx);
+        std::lock_guard<Dn2CppMutex> lk(s->mtx);
         c = s->head;
         if (c == nullptr)
             return false;
@@ -1798,7 +1798,7 @@ static void dn2cpp_task_publish_status_locked(Dn2CppTask* t, int32_t status, boo
     {
         if (w->task != t)
             continue;
-        std::lock_guard<std::mutex> lock(w->scheduler->mtx);
+        std::lock_guard<Dn2CppMutex> lock(w->scheduler->mtx);
         w->scheduler->cv.recheck();
     }
     if (g_task_completion_waiters != 0)
@@ -1832,7 +1832,7 @@ static void dn2cpp_task_complete(Dn2CppTask* t, int32_t status, uint64_t result,
 {
     Dn2CppCont* conts;
     {
-        std::lock_guard<std::mutex> lock(g_task_mtx);
+        std::lock_guard<Dn2CppMutex> lock(g_task_mtx);
         if (t->finishProvenance.load(std::memory_order_relaxed) & DN2CPP_TASK_EXPLICIT_FINISH)
             return;
         conts = dn2cpp_task_publish_locked(t, status, result, exception, source);
@@ -1862,7 +1862,7 @@ static bool dn2cpp_task_finish_recorded(Dn2CppTask* t, int32_t status, uint64_t 
     // keep the same compact native aggregate when no holder has been needed.
     Dn2CppObject* nativeAggregate = payloads == nullptr || hasDispatch
         ? nullptr : dn2cpp_aggregate_exception_new(payloads);
-    std::unique_lock<std::mutex> lock(g_task_mtx);
+    std::unique_lock<Dn2CppMutex> lock(g_task_mtx);
     bool queueRejection = kind == Dn2CppTaskFinishKind::RejectedAfterCompletion;
     if ((!queueRejection && t->status != DN2CPP_TASK_PENDING) || t->exceptionHolderState == DN2CPP_TASK_HOLDER_RESERVED)
         return false;
@@ -1914,7 +1914,7 @@ static bool dn2cpp_task_finish_recorded(Dn2CppTask* t, int32_t status, uint64_t 
     {
         auto* candidate = g_task_holder_create(t);
         {
-            std::lock_guard<std::mutex> publish(g_task_mtx);
+            std::lock_guard<Dn2CppMutex> publish(g_task_mtx);
             holder = t->exceptionHolder.load(std::memory_order_relaxed);
             if (holder == nullptr)
             {
@@ -1956,7 +1956,7 @@ static bool dn2cpp_task_finish_recorded(Dn2CppTask* t, int32_t status, uint64_t 
         }
         else if (status == DN2CPP_TASK_CANCELED && (exception == nullptr || cancelDispatch != nullptr))
             exception = g_task_holder_cancellation(holder);
-        std::lock_guard<std::mutex> publish(g_task_mtx);
+        std::lock_guard<Dn2CppMutex> publish(g_task_mtx);
         if (recorded == nullptr && nativeAggregate != nullptr)
             dn2cpp_gc_store_ref(&t->exceptionAggregate, nativeAggregate);
         t->exceptionHolderState = recorded == nullptr ? DN2CPP_TASK_HOLDER_UNPUBLISHED
@@ -2045,7 +2045,7 @@ static Dn2CppCont* dn2cpp_task_register_cont(Dn2CppTask* t, void (*fn)(void*), v
     c->owner = synchronous ? nullptr : dn2cpp_sched_self();
     c->capturedContext = needsOwner;
     c->resumeMode = Dn2CppResumeScope::current();
-    std::lock_guard<std::mutex> lk(g_task_mtx);
+    std::lock_guard<Dn2CppMutex> lk(g_task_mtx);
     if (dependent != nullptr && dependent->status != DN2CPP_TASK_PENDING)
         return nullptr;
     if (t->status != DN2CPP_TASK_PENDING)
@@ -2148,7 +2148,7 @@ static void dn2cpp_task_remove_continuation_locked(Dn2CppTask* task, void (*fn)(
 
 static void dn2cpp_task_remove_continuation(Dn2CppTask* task, void (*fn)(void*), void* state)
 {
-    std::lock_guard<std::mutex> lock(g_task_mtx);
+    std::lock_guard<Dn2CppMutex> lock(g_task_mtx);
     dn2cpp_task_remove_continuation_locked(task, fn, state);
 }
 
@@ -2308,7 +2308,7 @@ struct Dn2CppTimerQueues
 {
     Dn2CppScheduler* owners[2];
     int count;
-    std::unique_lock<std::mutex> locks[2];
+    std::unique_lock<Dn2CppMutex> locks[2];
     bool claimed[2]{};
     bool foreign = false;
     Dn2CppScheduler* publishingPool = nullptr;
@@ -2319,7 +2319,7 @@ struct Dn2CppTimerQueues
         : owners{first, second}, count(second != nullptr && first != second ? 2 : 1)
     {
         for (int i = 0; i < count; ++i)
-            locks[i] = std::unique_lock<std::mutex>(owners[i]->mtx, std::defer_lock);
+            locks[i] = std::unique_lock<Dn2CppMutex>(owners[i]->mtx, std::defer_lock);
         lock();
     }
 
@@ -2574,7 +2574,7 @@ static void dn2cpp_task_timer_schedule(Dn2CppTimer* e, Dn2CppTask* target)
     dn2cpp_pending_link<g_pending_timers>(e);
     Dn2CppScheduler* s = e->owner;
     {
-        std::lock_guard<std::mutex> lk(s->mtx);
+        std::lock_guard<Dn2CppMutex> lk(s->mtx);
         if (s->timers_tail != nullptr)
             dn2cpp_gc_store_ref(&s->timers_tail->next, e);
         else
@@ -2601,7 +2601,7 @@ static void dn2cpp_task_timer_cancel(Dn2CppTimer* timer)
     Dn2CppScheduler* s = timer->owner;
     bool removed = false;
     {
-        std::lock_guard<std::mutex> lk(s->mtx);
+        std::lock_guard<Dn2CppMutex> lk(s->mtx);
         Dn2CppTimer* previous = nullptr;
         for (Dn2CppTimer** p = &s->timers; *p != nullptr; p = &(*p)->next)
         {
@@ -2672,7 +2672,7 @@ struct Dn2CppWallDeadline
     bool linked;
 };
 
-static std::mutex& g_deadline_mtx = dn2cpp_never_destroyed<std::mutex>();
+static Dn2CppMutex& g_deadline_mtx = dn2cpp_never_destroyed<Dn2CppMutex>();
 static Dn2CppBaseCondVar& g_deadline_cv = dn2cpp_never_destroyed<Dn2CppBaseCondVar>();
 static std::thread& g_deadline_worker = dn2cpp_never_destroyed<std::thread>();
 static DN2CPP_GC_STATIC_ROOT Dn2CppWallDeadline* g_deadline_head = nullptr;
@@ -2711,7 +2711,7 @@ static void dn2cpp_deadline_post(Dn2CppCont* c)
     c->resumeMode = Dn2CppResumeMode::Deadline;
     if (c->fn == &dn2cpp_post_await || c->fn == &dn2cpp_schedule_await)
         static_cast<Dn2CppCapturedAwait*>(c->state)->resumeMode = c->resumeMode;
-    std::lock_guard<std::mutex> lock(g_deadline_mtx);
+    std::lock_guard<Dn2CppMutex> lock(g_deadline_mtx);
     if (g_deadline_stop) return; // normal host teardown no longer accepts new work
     if (!g_deadline_worker.joinable())
         g_deadline_worker = std::thread(dn2cpp_deadline_worker_run);
@@ -2729,7 +2729,7 @@ static void dn2cpp_deadline_post_worker()
         Dn2CppGCThread gc;
         dn2cpp_timer_principal_mark_self();
         dn2cpp_sched_self()->deadline_callback_owner = true;
-        std::unique_lock<std::mutex> lock(g_deadline_mtx);
+        std::unique_lock<Dn2CppMutex> lock(g_deadline_mtx);
         for (;;)
         {
             g_deadline_post_cv.wait(lock, [] { return g_deadline_stop || g_deadline_posts.head != nullptr; });
@@ -2748,7 +2748,7 @@ static void dn2cpp_deadline_post_worker()
         }
         --g_deadline_post_available;
     }
-    std::lock_guard<std::mutex> lock(g_deadline_mtx);
+    std::lock_guard<Dn2CppMutex> lock(g_deadline_mtx);
     --g_deadline_post_live;
     g_deadline_idle_cv.notify_all();
 }
@@ -2772,7 +2772,7 @@ static void dn2cpp_deadline_worker_run()
     {
         Dn2CppGCThread gc;
         dn2cpp_timer_principal_mark_self();
-        std::unique_lock<std::mutex> lock(g_deadline_mtx);
+        std::unique_lock<Dn2CppMutex> lock(g_deadline_mtx);
         for (;;)
         {
             auto* node = g_deadline_head;
@@ -2807,7 +2807,7 @@ static void dn2cpp_deadline_worker_run()
             }
         }
     }
-    std::lock_guard<std::mutex> lock(g_deadline_mtx);
+    std::lock_guard<Dn2CppMutex> lock(g_deadline_mtx);
     g_deadline_exited = true;
     g_deadline_idle_cv.notify_all();
 }
@@ -2826,7 +2826,7 @@ static void dn2cpp_cancel_wall_deadline(void* p)
 {
     auto* node = static_cast<Dn2CppWallDeadline*>(p);
     {
-        std::lock_guard<std::mutex> lock(g_deadline_mtx);
+        std::lock_guard<Dn2CppMutex> lock(g_deadline_mtx);
         if (!dn2cpp_cancel_deadline_locked(node)) return;
     }
     dn2cpp_timer_principal_leave();
@@ -2869,7 +2869,7 @@ void dn2cpp_task_arm_wall_deadline(Dn2CppTask* target, Dn2CppTaskClock::time_poi
     // Register before publishing: a release racing registration either observes
     // a linked entry and unlinks it, or makes the following status check fail.
     dn2cpp_task_on_completed_sync(target, dn2cpp_cancel_wall_deadline, node);
-    std::unique_lock<std::mutex> lock(g_deadline_mtx);
+    std::unique_lock<Dn2CppMutex> lock(g_deadline_mtx);
     if (target->status != DN2CPP_TASK_PENDING) return;
     if (g_deadline_stop)
     {
@@ -2889,7 +2889,7 @@ Dn2CppExternalWait::Dn2CppExternalWait(int64_t timeoutMs)
         return;
     bool offer = false;
     {
-        std::lock_guard<std::mutex> lock(s->mtx);
+        std::lock_guard<Dn2CppMutex> lock(s->mtx);
         if (s->external_wait)
             return;
         active = s->external_wait = true;
@@ -2909,7 +2909,7 @@ Dn2CppExternalWait::Dn2CppExternalWait(int64_t timeoutMs)
             // A short sleep in SpinUntil need not arm distant timers.
             auto until = timeoutMs < 0 ? Dn2CppTaskClock::time_point::max()
                 : Dn2CppTaskClock::now() + std::chrono::milliseconds(timeoutMs);
-            std::lock_guard<std::mutex> clock(g_deadline_mtx);
+            std::lock_guard<Dn2CppMutex> clock(g_deadline_mtx);
             for (auto* e = s->timers; e != nullptr && !g_deadline_stop; e = e->next)
             {
                 if (e->wall_due > until || e->mode == Dn2CppResumeMode::Deadline)
@@ -2938,13 +2938,13 @@ Dn2CppExternalWait::~Dn2CppExternalWait()
     auto* s = t_sched_ptr;
     int removed = 0;
     {
-        std::lock_guard<std::mutex> lock(s->mtx);
+        std::lock_guard<Dn2CppMutex> lock(s->mtx);
         s->external_wait = false;
         // A claimed timer leaves the list with its clock registration.
         // Withdraw the rest before the owner resumes cooperative scheduling.
         if (s->timers != nullptr)
         {
-            std::lock_guard<std::mutex> clock(g_deadline_mtx);
+            std::lock_guard<Dn2CppMutex> clock(g_deadline_mtx);
             for (auto* e = s->timers; e != nullptr; e = e->next)
                 if (e->externalDeadline != nullptr && dn2cpp_cancel_deadline_locked(e->externalDeadline))
                     ++removed;
@@ -2956,7 +2956,7 @@ Dn2CppExternalWait::~Dn2CppExternalWait()
 
 int32_t dn2cpp_deadlines_quiesce(Dn2CppTaskClock::time_point deadline, bool infinite)
 {
-    std::unique_lock<std::mutex> lock(g_deadline_mtx);
+    std::unique_lock<Dn2CppMutex> lock(g_deadline_mtx);
     if (!g_deadline_worker.joinable())
     {
         if (g_deadline_stop) return -1;
@@ -2988,7 +2988,7 @@ int32_t dn2cpp_deadlines_quiesce(Dn2CppTaskClock::time_point deadline, bool infi
 
 void dn2cpp_deadlines_resume()
 {
-    std::lock_guard<std::mutex> lock(g_deadline_mtx);
+    std::lock_guard<Dn2CppMutex> lock(g_deadline_mtx);
     g_deadline_stop = g_deadline_exited = false;
 }
 #endif
@@ -3716,7 +3716,7 @@ static int32_t dn2cpp_task_try_complete(Dn2CppTask* t, int32_t status, uint64_t 
     Dn2CppCont* conts = nullptr;
     int32_t won;
     {
-        std::lock_guard<std::mutex> lock(g_task_mtx);
+        std::lock_guard<Dn2CppMutex> lock(g_task_mtx);
         won = dn2cpp_task_try_complete_locked(t, status, result, exception, aggregate, conts, source,
             false, true, forwardedFrom);
     }
@@ -3736,7 +3736,7 @@ static void dn2cpp_task_forward_completion(Dn2CppTask* target, Dn2CppTask* input
         Dn2CppCont* conts = nullptr;
         bool forwardedNative = false;
         {
-            std::lock_guard<std::mutex> lock(g_task_mtx);
+            std::lock_guard<Dn2CppMutex> lock(g_task_mtx);
             if (target->status != DN2CPP_TASK_PENDING || target->exceptionHolderState == DN2CPP_TASK_HOLDER_RESERVED)
                 return;
             if (input->exceptionHolder.load(std::memory_order_relaxed) == nullptr
@@ -3845,7 +3845,7 @@ void dn2cpp_task_try_set_result_deferred(Dn2CppTask* t, uint64_t result, Dn2CppC
     {
         // Each semaphore waiter has its own policy, even when a callback
         // worker reenters Release and completes an ordinary indefinite wait.
-        std::lock_guard<std::mutex> lock(g_task_mtx);
+        std::lock_guard<Dn2CppMutex> lock(g_task_mtx);
         if (!dn2cpp_task_try_complete_locked(t, DN2CPP_TASK_SUCCEEDED, result, nullptr, nullptr, conts,
                 nullptr, false, false) || conts == nullptr)
             return;
@@ -3888,7 +3888,7 @@ static int32_t dn2cpp_task_await_winner(Dn2CppTask* t, int32_t won)
     if (won || t->status != DN2CPP_TASK_PENDING)
         return won;
     // A competing finish can reserve the task while capturing managed exceptions.
-    std::unique_lock<std::mutex> lock(g_task_mtx);
+    std::unique_lock<Dn2CppMutex> lock(g_task_mtx);
     ++g_task_completion_waiters;
     g_task_completed.wait_task(lock, [t] { return t->status != DN2CPP_TASK_PENDING; });
     --g_task_completion_waiters;
@@ -4013,7 +4013,7 @@ struct Dn2CppCancelReg
 // run OUTSIDE this lock (a callback may itself Register/Cancel/poll
 // IsCancellationRequested without re-entering it), so the lock never wraps user
 // code and cross-thread cancellation cannot self-deadlock.
-static std::mutex& g_cts_mtx = dn2cpp_never_destroyed<std::mutex>();
+static Dn2CppMutex& g_cts_mtx = dn2cpp_never_destroyed<Dn2CppMutex>();
 
 // Under g_cts_mtx, either Cancel owns the callback through the LIFO list
 // or the caller must handle cancellation after dropping the lock.
@@ -4028,7 +4028,7 @@ static DN2CPP_FORCE_INLINE bool dn2cpp_cts_try_publish_locked(Dn2CppCancelSource
 
 static bool dn2cpp_delay_claim_cancellation(Dn2CppCancelReg* registration)
 {
-    std::lock_guard<std::mutex> lock(g_cts_mtx);
+    std::lock_guard<Dn2CppMutex> lock(g_cts_mtx);
     if (!registration->delayArmed)
         return false;
     registration->delayArmed = false;
@@ -4051,7 +4051,7 @@ static void dn2cpp_cancel_delegate_task(Dn2CppCancelReg* registration)
     Dn2CppCont* continuations = nullptr;
     bool canceled;
     {
-        std::lock_guard<std::mutex> lock(g_task_mtx);
+        std::lock_guard<Dn2CppMutex> lock(g_task_mtx);
         work = task->cold;
         bool waitingContinuation = task->startKind == DN2CPP_TASK_ORIGIN_CONTINUATION;
         if (task->status != DN2CPP_TASK_PENDING || (work == nullptr && !waitingContinuation))
@@ -4082,7 +4082,7 @@ static void dn2cpp_cancel_delegate_task(Dn2CppCancelReg* registration)
         {
             dn2cpp_throw(dn2cpp_task_wrap_scheduler_exception(queue, e));
         }
-        std::lock_guard<std::mutex> lock(g_task_mtx);
+        std::lock_guard<Dn2CppMutex> lock(g_task_mtx);
         if (task->cold != work || (task->execution & DN2CPP_TASK_INVOKED)) return;
         if (dn2cpp_task_try_complete_locked(task, DN2CPP_TASK_CANCELED, 0, nullptr,
             nullptr, continuations, registration->source, false))
@@ -4132,7 +4132,7 @@ void dn2cpp_cts_cancel(Dn2CppCancelSource* src, bool throwOnFirstException)
         return;
     Dn2CppCancelReg* head;
     {
-        std::lock_guard<std::mutex> lk(g_cts_mtx);
+        std::lock_guard<Dn2CppMutex> lk(g_cts_mtx);
         if (src->canceled)
             return;
         src->canceled.store(1, std::memory_order_release);
@@ -4218,7 +4218,7 @@ static void dn2cpp_cts_link_one(Dn2CppCancelSource* child, Dn2CppCancelSource* p
     r->child = child;
     r->next = nullptr;
     {
-        std::lock_guard<std::mutex> lk(g_cts_mtx);
+        std::lock_guard<Dn2CppMutex> lk(g_cts_mtx);
         if (dn2cpp_cts_try_publish_locked(parent, r))
             return;
     }
@@ -4271,7 +4271,7 @@ int32_t dn2cpp_cts_is_cancelled(Dn2CppCancelSource* src)
     if (src->timerDueNs == 0)
         return 0;
     {
-        std::lock_guard<std::mutex> lk(g_cts_mtx);
+        std::lock_guard<Dn2CppMutex> lk(g_cts_mtx);
         if (src->disposed || dn2cpp_steady_now_ns() < src->timerDueNs)
             return 0;
         src->timerDueNs = 0;
@@ -4301,7 +4301,7 @@ Dn2CppCancelReg* dn2cpp_cts_register(Dn2CppCancelSource* src, Dn2CppObject* call
     r->child = nullptr;
     r->next = nullptr;
     {
-        std::lock_guard<std::mutex> lk(g_cts_mtx);
+        std::lock_guard<Dn2CppMutex> lk(g_cts_mtx);
         if (dn2cpp_cts_try_publish_locked(src, r))
             return r;
     }
@@ -4331,7 +4331,7 @@ Dn2CppCancelReg* dn2cpp_cts_register_state(Dn2CppCancelSource* src, Dn2CppObject
     r->child = nullptr;
     r->next = nullptr;
     {
-        std::lock_guard<std::mutex> lk(g_cts_mtx);
+        std::lock_guard<Dn2CppMutex> lk(g_cts_mtx);
         if (dn2cpp_cts_try_publish_locked(src, r))
             return r;
     }
@@ -4376,7 +4376,7 @@ Dn2CppCancelReg* dn2cpp_cts_register_state_token(Dn2CppCancelSource* src, Dn2Cpp
     r->child = nullptr;
     r->next = nullptr;
     {
-        std::lock_guard<std::mutex> lk(g_cts_mtx);
+        std::lock_guard<Dn2CppMutex> lk(g_cts_mtx);
         if (dn2cpp_cts_try_publish_locked(src, r))
             return r;
     }
@@ -4389,7 +4389,7 @@ int32_t dn2cpp_ctr_unregister(Dn2CppCancelReg* reg)
     if (reg == nullptr || reg->source == nullptr)
         return 0;
     Dn2CppCancelSource* src = reg->source;
-    std::lock_guard<std::mutex> lk(g_cts_mtx);
+    std::lock_guard<Dn2CppMutex> lk(g_cts_mtx);
     for (Dn2CppCancelReg** pp = &src->regs; *pp != nullptr; pp = &(*pp)->next)
     {
         if (*pp == reg)
@@ -4469,7 +4469,7 @@ static void dn2cpp_cts_timer_thread(Dn2CppCancelSource** cell)
     t_on_timer_thread = true;         // this thread is its own deadlock-test exemption
     for (;;)
     {
-        std::unique_lock<std::mutex> lk(g_cts_mtx);
+        std::unique_lock<Dn2CppMutex> lk(g_cts_mtx);
         Dn2CppCancelSource* s = *cell;   // always re-read: never cache a GC pointer here
         if (s->canceled || s->disposed || s->timerDueNs == 0)
         {
@@ -4524,7 +4524,7 @@ void dn2cpp_cts_cancel_after(Dn2CppCancelSource* src, int64_t ms, const char* pa
     if (src == nullptr)
         dn2cpp_throw_null_reference();
     {
-        std::lock_guard<std::mutex> lk(g_cts_mtx);
+        std::lock_guard<Dn2CppMutex> lk(g_cts_mtx);
         if (src->disposed)
             dn2cpp_throw(dn2cpp_exception_new(&dn2cpp_object_disposed_exception_type,
                 dn2cpp_sr_message(DN2CPP_SR_CANCELLATION_SOURCE_DISPOSED, nullptr, 0), nullptr));
@@ -4536,7 +4536,7 @@ void dn2cpp_cts_cancel_after(Dn2CppCancelSource* src, int64_t ms, const char* pa
     }
     Dn2CppCancelSource** cell = nullptr;
     {
-        std::lock_guard<std::mutex> lk(g_cts_mtx);
+        std::lock_guard<Dn2CppMutex> lk(g_cts_mtx);
         if (src->canceled || src->disposed)
             return;
         src->timerDueNs = ms < 0 ? 0 : dn2cpp_steady_now_ns() + ms * 1000000LL;
@@ -4594,7 +4594,7 @@ void dn2cpp_cts_cancel_after(Dn2CppCancelSource* src, int64_t ms, const char* pa
             // defeated wait would hang instead of reporting. Nothing decrements it: the
             // thread that would have is the one that does not exist.
             {
-                std::lock_guard<std::mutex> lk(g_cts_mtx);
+                std::lock_guard<Dn2CppMutex> lk(g_cts_mtx);
                 src->timerLive = 0;
                 src->timerDueNs = 0;
             }
@@ -4625,7 +4625,7 @@ void dn2cpp_cts_dispose(Dn2CppCancelSource* src)
     if (src == nullptr)
         return;
     {
-        std::lock_guard<std::mutex> lk(g_cts_mtx);
+        std::lock_guard<Dn2CppMutex> lk(g_cts_mtx);
         if (!src->disposed)
         {
             // Cancel owns an already-detached list. Drop only delegate tasks still
@@ -4663,7 +4663,7 @@ static void dn2cpp_delay_unregister(void* state)
         // Cancel may already have detached the list. Disarm the node itself so a
         // younger callback can finish the delay before its cancellation is claimed.
         // A callback that already claimed the node keeps its right to run.
-        std::lock_guard<std::mutex> lock(g_cts_mtx);
+        std::lock_guard<Dn2CppMutex> lock(g_cts_mtx);
         registration->delayArmed = false;
     }
     dn2cpp_cts_unregister(registration);
@@ -4697,7 +4697,7 @@ Dn2CppTask* dn2cpp_task_delay_ct(int64_t ms, Dn2CppCancelSource* src)
         r->child = nullptr;
         bool raced;
         {
-            std::lock_guard<std::mutex> lk(g_cts_mtx);
+            std::lock_guard<Dn2CppMutex> lk(g_cts_mtx);
             raced = !dn2cpp_cts_try_publish_locked(src, r);
         }
         dn2cpp_task_on_completed_sync(t, &dn2cpp_delay_unregister, r);
@@ -4782,7 +4782,7 @@ static bool dn2cpp_task_drain_settle(Dn2CppTask* t)
             waker_registered = true;
         }
         Dn2CppScheduler* s = dn2cpp_sched_self();
-        std::unique_lock<std::mutex> lk(s->mtx);
+        std::unique_lock<Dn2CppMutex> lk(s->mtx);
         if (wake != Dn2CppTaskClock::time_point::max())
         {
             if (s->head == nullptr && s->timers != nullptr && t->status == DN2CPP_TASK_PENDING)
@@ -4924,7 +4924,7 @@ static void dn2cpp_pool_take_cont(Dn2CppObject*, Dn2CppObject* state)
     Dn2CppCont* c;
     bool more;
     {
-        std::lock_guard<std::mutex> lock(s->mtx);
+        std::lock_guard<Dn2CppMutex> lock(s->mtx);
         c = s->pool_worker || s->external_wait ? dn2cpp_sched_take_unbound_locked(s) : nullptr;
         more = c != nullptr && s->head != nullptr;
         s->pool_offer = more;
@@ -5017,7 +5017,7 @@ static bool dn2cpp_task_drain_timed(Dn2CppTask* t, int32_t ms)
             continue;
         if (now >= wait.deadline)
             break;
-        std::unique_lock<std::mutex> lock(s->mtx);
+        std::unique_lock<Dn2CppMutex> lock(s->mtx);
         if (t->status != DN2CPP_TASK_PENDING)
             break;
         // A positive wait cannot run arbitrary managed code on its caller.
@@ -5156,7 +5156,7 @@ Dn2CppObject* dn2cpp_task_exception(Dn2CppTask* t)
         Dn2CppArrayRef* inner = dn2cpp_newarr_ref(1);
         dn2cpp_gc_store_ref(&inner->data[0], t->exception);
         Dn2CppObject* agg = dn2cpp_aggregate_exception_new(inner);
-        std::lock_guard<std::mutex> lk(g_task_mtx);
+        std::lock_guard<Dn2CppMutex> lk(g_task_mtx);
         if (t->exceptionAggregate == nullptr)
             dn2cpp_gc_store_ref(&t->exceptionAggregate, agg);
     }
@@ -5187,7 +5187,7 @@ void dn2cpp_sched_pump()
     // is rooted by this frame's stack.
     Dn2CppCont* c;
     {
-        std::lock_guard<std::mutex> lk(s->mtx);
+        std::lock_guard<Dn2CppMutex> lk(s->mtx);
         c = s->head;
         s->head = nullptr;
         s->tail = nullptr;
@@ -5235,7 +5235,7 @@ const Dn2CppType dn2cpp_thread_type_obj = { { &dn2cpp_type_type }, &dn2cpp_threa
 // Dn2CppThread via a plain pointer; it outlives the program like the monitor table.
 struct Dn2CppThreadSync
 {
-    std::mutex m;
+    Dn2CppMutex m;
     Dn2CppWaitCondition cv;
     bool done = false;
     std::atomic<bool> resetPriority{false};
@@ -5264,7 +5264,7 @@ static void dn2cpp_thread_signal_done(Dn2CppThread* t)
     if (s == nullptr)
         return;
     {
-        std::lock_guard<std::mutex> lk(s->m);
+        std::lock_guard<Dn2CppMutex> lk(s->m);
         s->done = true;
     }
     s->cv.notify_all();
@@ -5294,7 +5294,7 @@ static void dn2cpp_thread_trampoline(Dn2CppThread* t)
     {
         // A live setter may have superseded the pre-start hint.
         auto* s = static_cast<Dn2CppThreadSync*>(t->sync);
-        std::lock_guard<std::mutex> lock(s->m);
+        std::lock_guard<Dn2CppMutex> lock(s->m);
         if (t->priority != DN2CPP_THREAD_PRIORITY_NORMAL)
             SetThreadPriority(GetCurrentThread(), t->priority - DN2CPP_THREAD_PRIORITY_NORMAL);
     }
@@ -5367,7 +5367,7 @@ static void dn2cpp_thread_spawn(Dn2CppThread* t, Dn2CppThreadFlow flow)
     auto* s = static_cast<Dn2CppThreadSync*>(t->sync);
     try
     {
-        std::lock_guard<std::mutex> lk(s->m);
+        std::lock_guard<Dn2CppMutex> lk(s->m);
         t->handle = new std::thread([t] { dn2cpp_thread_trampoline(t); });
     }
     catch (...)
@@ -5381,14 +5381,14 @@ static void dn2cpp_thread_spawn(Dn2CppThread* t, Dn2CppThreadFlow flow)
 // A thread starts once. The claim is atomic, so neither a second Start nor two racing
 // ones run the body again over the same object, and a refused Start(object) leaves the
 // thread unstarted. As in .NET, the already-started refusal precedes the delegate-kind one.
-static std::mutex& g_thread_start_mtx = dn2cpp_never_destroyed<std::mutex>();
+static Dn2CppMutex& g_thread_start_mtx = dn2cpp_never_destroyed<Dn2CppMutex>();
 
 static void dn2cpp_thread_claim_start(Dn2CppThread* t, bool withArg, Dn2CppObject* arg)
 {
     const Dn2CppTypeInfo* refusedAs = nullptr;
     const char* refusal = nullptr;
     {
-        std::lock_guard<std::mutex> lk(g_thread_start_mtx);
+        std::lock_guard<Dn2CppMutex> lk(g_thread_start_mtx);
         if (t->sync != nullptr)
         {
             refusedAs = &dn2cpp_thread_state_exception_type;
@@ -5425,7 +5425,7 @@ static Dn2CppThreadSync* dn2cpp_thread_started_sync(Dn2CppThread* t)
 {
     Dn2CppThreadSync* s;
     {
-        std::lock_guard<std::mutex> lk(g_thread_start_mtx);
+        std::lock_guard<Dn2CppMutex> lk(g_thread_start_mtx);
         s = static_cast<Dn2CppThreadSync*>(t->sync);
     }
     if (s == nullptr)
@@ -5439,7 +5439,7 @@ static void dn2cpp_thread_reap(Dn2CppThread* t, Dn2CppThreadSync* s)
 {
     std::thread* th;
     {
-        std::lock_guard<std::mutex> lk(s->m);
+        std::lock_guard<Dn2CppMutex> lk(s->m);
         th = static_cast<std::thread*>(t->handle);
         t->handle = nullptr;
     }
@@ -5454,7 +5454,7 @@ void dn2cpp_thread_join(Dn2CppThread* t)
 {
     auto* s = dn2cpp_thread_started_sync(t);
     {
-        std::unique_lock<std::mutex> lk(s->m);
+        std::unique_lock<Dn2CppMutex> lk(s->m);
         s->cv.wait(lk, [s] { return s->done; });
     }
     dn2cpp_thread_reap(t, s);
@@ -5477,7 +5477,7 @@ int32_t dn2cpp_thread_join_timeout(Dn2CppThread* t, int32_t ms)
     }
     bool done;
     {
-        std::unique_lock<std::mutex> lk(s->m);
+        std::unique_lock<Dn2CppMutex> lk(s->m);
         done = s->cv.wait_for(lk, std::chrono::milliseconds(ms), [s] { return s->done; });
     }
     if (!done)
@@ -5491,8 +5491,8 @@ void dn2cpp_thread_sleep(int32_t ms)
     dn2cpp_timeout_require_ms(ms);
     if (ms == -1)
     {
-        std::mutex mutex;
-        std::unique_lock<std::mutex> lock(mutex);
+        Dn2CppMutex mutex;
+        std::unique_lock<Dn2CppMutex> lock(mutex);
         Dn2CppWaitCondition never;
         never.wait(lock, [] { return false; });
         return;
@@ -5527,7 +5527,7 @@ struct Dn2CppMaterializedThread
     Dn2CppMaterializedThread* next;
 };
 static DN2CPP_GC_STATIC_ROOT Dn2CppMaterializedThread* g_materialized_threads = nullptr;
-static std::mutex& g_materialized_mtx = dn2cpp_never_destroyed<std::mutex>();
+static Dn2CppMutex& g_materialized_mtx = dn2cpp_never_destroyed<Dn2CppMutex>();
 
 static void dn2cpp_thread_materialize_current(int32_t managedId)
 {
@@ -5541,7 +5541,7 @@ static void dn2cpp_thread_materialize_current(int32_t managedId)
     auto* node = static_cast<Dn2CppMaterializedThread*>(dn2cpp_alloc(sizeof(Dn2CppMaterializedThread)));
     node->t = t;
     {
-        std::lock_guard<std::mutex> lk(g_materialized_mtx);
+        std::lock_guard<Dn2CppMutex> lk(g_materialized_mtx);
         dn2cpp_gc_store_ref(&node->next, g_materialized_threads);
         g_materialized_threads = node;
     }
@@ -5573,15 +5573,15 @@ void dn2cpp_thread_set_background(Dn2CppThread* t, int32_t v) { t->isBackground 
 
 // Start publishes sync once. Before that the start lock protects priority;
 // afterwards the completion lock also protects the OS handle from Join.
-static std::unique_lock<std::mutex> dn2cpp_thread_lock_priority(Dn2CppThread* t)
+static std::unique_lock<Dn2CppMutex> dn2cpp_thread_lock_priority(Dn2CppThread* t)
 {
     dn2cpp_null_check(t);
-    std::unique_lock<std::mutex> lock(g_thread_start_mtx);
+    std::unique_lock<Dn2CppMutex> lock(g_thread_start_mtx);
     auto* s = static_cast<Dn2CppThreadSync*>(t->sync);
     if (s == nullptr)
         return lock;
     lock.unlock();
-    lock = std::unique_lock<std::mutex>(s->m);
+    lock = std::unique_lock<Dn2CppMutex>(s->m);
     if (s->done)
     {
         lock.unlock();
@@ -5658,7 +5658,7 @@ struct Dn2CppWorkItem
     Dn2CppResumeMode resumeMode = Dn2CppResumeScope::current();
 };
 
-static std::mutex& g_pool_mtx = dn2cpp_never_destroyed<std::mutex>();
+static Dn2CppMutex& g_pool_mtx = dn2cpp_never_destroyed<Dn2CppMutex>();
 static Dn2CppBaseCondVar& g_pool_cv = dn2cpp_never_destroyed<Dn2CppBaseCondVar>(); // the quiescer waits here
 static std::deque<Dn2CppWorkItem>& g_pool_q = dn2cpp_never_destroyed<std::deque<Dn2CppWorkItem>>();
 // Worker handles are retained, not detached: a host that unloads this library
@@ -5700,7 +5700,7 @@ static void dn2cpp_pool_wake_for_scheduler(Dn2CppScheduler* s)
     if (s == t_sched_ptr)
         return;
     {
-        std::lock_guard<std::mutex> lock(g_pool_mtx);
+        std::lock_guard<Dn2CppMutex> lock(g_pool_mtx);
         if (!s->pool_asleep)
             return;
         dn2cpp_pool_unlist_sleeper_locked(s);
@@ -5734,7 +5734,7 @@ static void dn2cpp_pool_unlink_locked(Dn2CppPoolNode* node)
 // rooted) can be collected. Walks the list under g_pool_mtx.
 static void dn2cpp_pool_unlink(Dn2CppPoolNode* node)
 {
-    std::lock_guard<std::mutex> lk(g_pool_mtx);
+    std::lock_guard<Dn2CppMutex> lk(g_pool_mtx);
     dn2cpp_pool_unlink_locked(node);
 }
 
@@ -5757,7 +5757,7 @@ static void dn2cpp_sched_sync_pool_principal(Dn2CppScheduler* s)
 {
     bool left = false;
     {
-        std::lock_guard<std::mutex> lk(s->mtx);
+        std::lock_guard<Dn2CppMutex> lk(s->mtx);
         bool pending = s->head != nullptr || s->timers != nullptr;
         bool principal = s->pool_local_principal.load(std::memory_order_relaxed);
         if (pending && !principal)
@@ -5784,7 +5784,7 @@ static void dn2cpp_sched_abandon_pool_local(Dn2CppScheduler* s)
     Dn2CppTimer* timers;
     bool left;
     {
-        std::lock_guard<std::mutex> lk(s->mtx);
+        std::lock_guard<Dn2CppMutex> lk(s->mtx);
         s->pool_worker = false;
         s->pool_stopped = true;
         conts = s->head;
@@ -5870,7 +5870,7 @@ static void dn2cpp_pool_worker()
     Dn2CppGCThread guard; // workers allocate managed objects -> must be GC-registered
     Dn2CppScheduler* scheduler = dn2cpp_sched_self();
     {
-        std::lock_guard<std::mutex> lk(scheduler->mtx);
+        std::lock_guard<Dn2CppMutex> lk(scheduler->mtx);
         scheduler->pool_worker = true;
     }
     bool preferLocal = false;
@@ -5886,13 +5886,13 @@ static void dn2cpp_pool_worker()
         bool runLocal = false;
         Dn2CppScheduler* successor = nullptr;
         {
-            std::unique_lock<std::mutex> lk(g_pool_mtx);
+            std::unique_lock<Dn2CppMutex> lk(g_pool_mtx);
             auto localReady = [&] {
                 if (!scheduler->pool_local_principal.load(std::memory_order_acquire))
                     return false;
                 if (localWake == Dn2CppTaskClock::time_point::min() || Dn2CppTaskClock::now() >= localWake)
                     return true;
-                std::lock_guard<std::mutex> queue(scheduler->mtx);
+                std::lock_guard<Dn2CppMutex> queue(scheduler->mtx);
                 return scheduler->head != nullptr || scheduler->timers == nullptr;
             };
             auto ready = [&] { return g_pool_stop || !g_pool_q.empty() || localReady(); };
@@ -6037,7 +6037,7 @@ static void dn2cpp_pool_worker()
     }
     dn2cpp_sched_abandon_pool_local(scheduler);
     {
-        std::lock_guard<std::mutex> lk(g_pool_mtx);
+        std::lock_guard<Dn2CppMutex> lk(g_pool_mtx);
         g_pool_live--;
     }
     // Wake the quiescer waiting for live == 0. Returning then runs the GC
@@ -6089,7 +6089,7 @@ static void dn2cpp_pool_discard_queued_locked()
 int32_t dn2cpp_pool_quiesce(std::chrono::steady_clock::time_point deadline, bool infinite)
 {
     {
-        std::unique_lock<std::mutex> lk(g_pool_mtx);
+        std::unique_lock<Dn2CppMutex> lk(g_pool_mtx);
         g_pool_stop = true;
         if (!g_pool_running)
             return 0;
@@ -6127,7 +6127,7 @@ int32_t dn2cpp_pool_quiesce(std::chrono::steady_clock::time_point deadline, bool
     }
     g_pool_threads.clear();
     {
-        std::lock_guard<std::mutex> lk(g_pool_mtx);
+        std::lock_guard<Dn2CppMutex> lk(g_pool_mtx);
         g_pool_running = false;
         // Other runtime threads may still finish a task and post continuations.
         // Keep admission closed until they too are joined.
@@ -6137,7 +6137,7 @@ int32_t dn2cpp_pool_quiesce(std::chrono::steady_clock::time_point deadline, bool
 
 void dn2cpp_pool_resume()
 {
-    std::lock_guard<std::mutex> lk(g_pool_mtx);
+    std::lock_guard<Dn2CppMutex> lk(g_pool_mtx);
     // Nothing queued during teardown may run after the library is restarted.
     dn2cpp_pool_discard_queued_locked();
     g_pool_stop = false;
@@ -6170,7 +6170,7 @@ static DN2CPP_FORCE_INLINE void dn2cpp_pool_publish(Dn2CppPoolNode* node, Dn2Cpp
         g_inflight_async_tasks.fetch_add(1, std::memory_order_acq_rel);
     Dn2CppScheduler* sleeper;
     {
-        std::lock_guard<std::mutex> lk(g_pool_mtx);
+        std::lock_guard<Dn2CppMutex> lk(g_pool_mtx);
         dn2cpp_pool_ensure_started_locked();
         // A failed startup must leave no fire-and-forget principal behind.
         // Count it before a worker can pop it and decrement the counter.
@@ -6474,7 +6474,7 @@ static void dn2cpp_register_delegate_cancellation(Dn2CppTask* task, Dn2CppCancel
     // first, even if it was installed before Start assigned the scheduler.
     bool alreadyCanceled;
     {
-        std::lock_guard<std::mutex> lock(g_cts_mtx);
+        std::lock_guard<Dn2CppMutex> lock(g_cts_mtx);
         if (!source->canceled && source->disposed)
             return;
         alreadyCanceled = !dn2cpp_cts_try_publish_locked(source, registration);
@@ -6556,7 +6556,7 @@ static Dn2CppTaskCold* dn2cpp_task_claim_cold(Dn2CppTask* t, bool synchronous,
     bool dispatchedUnowned;
     bool finishing;
     {
-        std::unique_lock<std::mutex> lk(g_task_mtx);
+        std::unique_lock<Dn2CppMutex> lk(g_task_mtx);
         dispatchedUnowned = t->startKind == DN2CPP_TASK_ORIGIN_UNOWNED_QUEUE;
         finishing = (t->finishProvenance.load(std::memory_order_relaxed) & DN2CPP_TASK_EXPLICIT_FINISH) != 0;
         c = finishing ? nullptr : t->cold;
@@ -6620,7 +6620,7 @@ static Dn2CppObject* dn2cpp_task_record_scheduler_failure(Dn2CppTask* t, const D
 {
     auto* wrapped = dn2cpp_task_wrap_scheduler_exception(queue, e);
     {
-        std::lock_guard<std::mutex> lock(g_task_mtx);
+        std::lock_guard<Dn2CppMutex> lock(g_task_mtx);
         if (t->status == DN2CPP_TASK_PENDING && (t->execution & DN2CPP_TASK_INVOKED))
             t->execution.fetch_or(DN2CPP_TASK_QUEUE_REJECTED_WHILE_RUNNING);
         dn2cpp_task_release_action_locked(t);
@@ -6715,7 +6715,7 @@ int32_t dn2cpp_task_execute_entry(Dn2CppTask* task)
 {
     Dn2CppTaskCold* work;
     {
-        std::unique_lock<std::mutex> lock(g_task_mtx);
+        std::unique_lock<Dn2CppMutex> lock(g_task_mtx);
         auto flags = task->execution.load(std::memory_order_relaxed);
         if (task->status == DN2CPP_TASK_CANCELED || (flags & DN2CPP_TASK_CANCELED_BEFORE_REJECTION)) return true;
         if (task->status != DN2CPP_TASK_PENDING || (flags & DN2CPP_TASK_INVOKED)) return false;
@@ -6831,7 +6831,7 @@ static void dn2cpp_task_offer_wait_inline(Dn2CppTask* task)
         return;
     const Dn2CppTaskSchedulerQueue* queue;
     {
-        std::lock_guard<std::mutex> lock(g_task_mtx);
+        std::lock_guard<Dn2CppMutex> lock(g_task_mtx);
         if (task->cold == nullptr || (task->execution.load(std::memory_order_relaxed) & DN2CPP_TASK_INVOKED)
             || (task->finishProvenance.load(std::memory_order_relaxed) & DN2CPP_TASK_EXPLICIT_FINISH))
             return;
@@ -6893,7 +6893,7 @@ int32_t dn2cpp_taskscheduler_try_run_inline(Dn2CppObject*, Dn2CppTask* task, int
     dn2cpp_null_check(task);
     Dn2CppTaskCold* work = nullptr;
     {
-        std::lock_guard<std::mutex> lock(g_task_mtx);
+        std::lock_guard<Dn2CppMutex> lock(g_task_mtx);
         int32_t origin = task->startKind.load(std::memory_order_relaxed);
         if ((task->finishProvenance.load(std::memory_order_relaxed) & DN2CPP_TASK_EXPLICIT_FINISH)
             || task->status == DN2CPP_TASK_CANCELED || (task->execution & DN2CPP_TASK_INVOKED)
@@ -6943,7 +6943,7 @@ void dn2cpp_taskscheduler_internal_queue(Dn2CppObject* scheduler, Dn2CppTask* ta
     bool canceled = false;
     bool foreignOwner = false;
     {
-        std::lock_guard<std::mutex> lock(g_task_mtx);
+        std::lock_guard<Dn2CppMutex> lock(g_task_mtx);
         int32_t origin = task->startKind.load(std::memory_order_relaxed);
         // A canceled cold task has no delegate left to dispatch or cancellation to publish.
         if (task->status == DN2CPP_TASK_CANCELED
@@ -7074,7 +7074,7 @@ static void dn2cpp_cont_with_cancel(void* p)
     // A token-bearing filter uses protected cancellation; the default-token
     // initial-state path cancels even when a start claim was already taken.
     {
-        std::lock_guard<std::mutex> lock(g_task_mtx);
+        std::lock_guard<Dn2CppMutex> lock(g_task_mtx);
         if (!dn2cpp_task_try_complete_locked(c->task, DN2CPP_TASK_CANCELED, 0,
             nullptr, nullptr, conts, source, source != nullptr)) return;
         if (c->queue != nullptr)
@@ -7088,7 +7088,7 @@ static void dn2cpp_cont_with_cancel(void* p)
 static bool dn2cpp_cont_with_prepare(Dn2CppCont* node, bool alreadyReady)
 {
     auto* c = static_cast<Dn2CppContWith*>(node->state);
-    std::lock_guard<std::mutex> lock(g_task_mtx);
+    std::lock_guard<Dn2CppMutex> lock(g_task_mtx);
     auto* scheduler = c->scheduler;
     dn2cpp_gc_store_ref(&c->scheduler, static_cast<Dn2CppObject*>(nullptr));
     if (dn2cpp_cont_with_filtered_out(c->options, c->antecedent->status))
@@ -7299,7 +7299,7 @@ Dn2CppTask* dn2cpp_task_wait_async(Dn2CppTask* t, Dn2CppCancelSource* src)
             r->next = nullptr;
             bool raced;
             {
-                std::lock_guard<std::mutex> lk(g_cts_mtx);
+                std::lock_guard<Dn2CppMutex> lk(g_cts_mtx);
                 raced = !dn2cpp_cts_try_publish_locked(src, r);
             }
             if (raced)
@@ -7384,7 +7384,7 @@ Dn2CppTask* dn2cpp_task_wait_async_timeout(Dn2CppTask* t, int64_t ticks,
         Dn2CppCancelReg* r = w->registration;
         bool canceled;
         {
-            std::lock_guard<std::mutex> lk(g_cts_mtx);
+            std::lock_guard<Dn2CppMutex> lk(g_cts_mtx);
             canceled = !dn2cpp_cts_try_publish_locked(src, r);
         }
         if (canceled)

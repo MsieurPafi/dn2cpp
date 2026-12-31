@@ -26,7 +26,7 @@
 // that pointer but, as it does not address the GC heap, ignores it.
 struct Dn2CppBlockingControl
 {
-    std::mutex mtx;                    // guards every field below + the node list
+    Dn2CppMutex mtx;                    // guards every field below + the node list
     Dn2CppWaitCondition notEmpty; // signaled on Add / CompleteAdding
     Dn2CppWaitCondition notFull;  // signaled on Take (bounded only)
     int32_t boundedCapacity;          // 0 => unbounded
@@ -132,7 +132,7 @@ void dn2cpp_blockingcoll_add(Dn2CppObject* coll, Dn2CppObject* boxedOrRef)
 {
     auto* c = static_cast<Dn2CppBlockingCollection*>(coll);
     auto* ctl = c->ctl;
-    std::unique_lock<std::mutex> lk(ctl->mtx);
+    std::unique_lock<Dn2CppMutex> lk(ctl->mtx);
     dn2cpp_blockingcoll_require_live(c);
     if (ctl->addingCompleted)
         dn2cpp_throw_sr0(&dn2cpp_invalid_operation_exception_type, DN2CPP_SR_BLOCKING_COMPLETED);
@@ -153,7 +153,7 @@ int32_t dn2cpp_blockingcoll_tryadd(Dn2CppObject* coll, Dn2CppObject* boxedOrRef,
     dn2cpp_blockingcoll_require_timeout(timeoutMs);
     auto* c = static_cast<Dn2CppBlockingCollection*>(coll);
     auto* ctl = c->ctl;
-    std::unique_lock<std::mutex> lk(ctl->mtx);
+    std::unique_lock<Dn2CppMutex> lk(ctl->mtx);
     dn2cpp_blockingcoll_require_live(c);
     if (ctl->addingCompleted)
         dn2cpp_throw_sr0(&dn2cpp_invalid_operation_exception_type, DN2CPP_SR_BLOCKING_COMPLETED);
@@ -183,7 +183,7 @@ Dn2CppObject* dn2cpp_blockingcoll_take(Dn2CppObject* coll)
 {
     auto* c = static_cast<Dn2CppBlockingCollection*>(coll);
     auto* ctl = c->ctl;
-    std::unique_lock<std::mutex> lk(ctl->mtx);
+    std::unique_lock<Dn2CppMutex> lk(ctl->mtx);
     dn2cpp_blockingcoll_require_live(c);
     ctl->notEmpty.wait(lk, [&] { return ctl->count > 0 || ctl->addingCompleted; });
     if (ctl->count == 0)
@@ -198,7 +198,7 @@ static void dn2cpp_blockingcoll_cancel_wait(Dn2CppObject*, Dn2CppObject* coll)
     auto* ctl = static_cast<Dn2CppBlockingCollection*>(coll)->ctl;
     // Serialize with the predicate-to-wait transition. Each consumer can have
     // a different token, so waking an arbitrary one could strand the canceled one.
-    std::lock_guard<std::mutex> lk(ctl->mtx);
+    std::lock_guard<Dn2CppMutex> lk(ctl->mtx);
     ctl->notEmpty.notify_all();
 }
 
@@ -212,7 +212,7 @@ int32_t dn2cpp_blockingcoll_trytake(Dn2CppObject* coll, int32_t timeoutMs, Dn2Cp
     auto* ctl = c->ctl;
     std::unique_ptr<Dn2CppCancelReg, decltype(&dn2cpp_cts_unregister)> registration(
         nullptr, &dn2cpp_cts_unregister);
-    std::unique_lock<std::mutex> lk(ctl->mtx);
+    std::unique_lock<Dn2CppMutex> lk(ctl->mtx);
     dn2cpp_blockingcoll_require_live(c);
 #ifdef __EMSCRIPTEN__
     // The threadless CancelAfter poll may run arbitrary callbacks synchronously.
@@ -280,7 +280,7 @@ void dn2cpp_blockingcoll_complete_adding(Dn2CppObject* coll)
     auto* c = static_cast<Dn2CppBlockingCollection*>(coll);
     auto* ctl = c->ctl;
     {
-        std::lock_guard<std::mutex> lk(ctl->mtx);
+        std::lock_guard<Dn2CppMutex> lk(ctl->mtx);
         dn2cpp_blockingcoll_require_live(c);
         ctl->addingCompleted = true;
     }
@@ -291,7 +291,7 @@ void dn2cpp_blockingcoll_complete_adding(Dn2CppObject* coll)
 int32_t dn2cpp_blockingcoll_count(Dn2CppObject* coll)
 {
     auto* c = static_cast<Dn2CppBlockingCollection*>(coll);
-    std::lock_guard<std::mutex> lk(c->ctl->mtx);
+    std::lock_guard<Dn2CppMutex> lk(c->ctl->mtx);
     dn2cpp_blockingcoll_require_live(c);
     return c->ctl->count;
 }
@@ -299,7 +299,7 @@ int32_t dn2cpp_blockingcoll_count(Dn2CppObject* coll)
 int32_t dn2cpp_blockingcoll_is_adding_completed(Dn2CppObject* coll)
 {
     auto* c = static_cast<Dn2CppBlockingCollection*>(coll);
-    std::lock_guard<std::mutex> lk(c->ctl->mtx);
+    std::lock_guard<Dn2CppMutex> lk(c->ctl->mtx);
     dn2cpp_blockingcoll_require_live(c);
     return c->ctl->addingCompleted ? 1 : 0;
 }
@@ -307,7 +307,7 @@ int32_t dn2cpp_blockingcoll_is_adding_completed(Dn2CppObject* coll)
 int32_t dn2cpp_blockingcoll_is_completed(Dn2CppObject* coll)
 {
     auto* c = static_cast<Dn2CppBlockingCollection*>(coll);
-    std::lock_guard<std::mutex> lk(c->ctl->mtx);
+    std::lock_guard<Dn2CppMutex> lk(c->ctl->mtx);
     dn2cpp_blockingcoll_require_live(c);
     return (c->ctl->addingCompleted && c->ctl->count == 0) ? 1 : 0;
 }
@@ -316,7 +316,7 @@ int32_t dn2cpp_blockingcoll_is_completed(Dn2CppObject* coll)
 int32_t dn2cpp_blockingcoll_bounded_capacity(Dn2CppObject* coll)
 {
     auto* c = static_cast<Dn2CppBlockingCollection*>(coll);
-    std::lock_guard<std::mutex> lk(c->ctl->mtx);
+    std::lock_guard<Dn2CppMutex> lk(c->ctl->mtx);
     dn2cpp_blockingcoll_require_live(c);
     int32_t cap = c->ctl->boundedCapacity;
     return cap > 0 ? cap : -1;
@@ -325,6 +325,6 @@ int32_t dn2cpp_blockingcoll_bounded_capacity(Dn2CppObject* coll)
 void dn2cpp_blockingcoll_dispose(Dn2CppObject* coll)
 {
     auto* c = static_cast<Dn2CppBlockingCollection*>(coll);
-    std::lock_guard<std::mutex> lk(c->ctl->mtx);
+    std::lock_guard<Dn2CppMutex> lk(c->ctl->mtx);
     c->ctl->disposed = true;
 }

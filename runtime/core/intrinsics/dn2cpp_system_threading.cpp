@@ -339,7 +339,7 @@ struct Dn2CppMonitor
     std::atomic<uintptr_t> owner{0};   // the owner's dn2cpp_monitor_self(), 0 while free
     std::atomic<uint32_t> entering{0}; // threads in dn2cpp_monitor_wait_free
     uint32_t count = 0;                // recursion depth, the owner's alone
-    std::mutex mtx;                    // guards the wait set, and a thread parks through it
+    Dn2CppMutex mtx;                    // guards the wait set, and a thread parks through it
     Dn2CppWaitCondition lock_cv;       // signaled when the lock becomes free (enter-waiters)
     Dn2CppMonitorWaiter* wait_head = nullptr;
     Dn2CppMonitorWaiter* wait_tail = nullptr;
@@ -404,7 +404,7 @@ struct Dn2CppMonitorTable
     static constexpr uint32_t kStripes = 64;
     struct Stripe
     {
-        std::mutex mtx;
+        Dn2CppMutex mtx;
         std::unordered_map<void*, Dn2CppMonitor*> map;
     };
     Stripe stripes[kStripes];
@@ -437,7 +437,7 @@ static uintptr_t dn2cpp_monitor_self()
 DN2CPP_NOINLINE static Dn2CppMonitor* dn2cpp_monitor_lookup(void* o, Dn2CppMonitorTable& table, bool create)
 {
     Dn2CppMonitorTable::Stripe& s = table.StripeFor(o);
-    std::lock_guard<std::mutex> lk(s.mtx);
+    std::lock_guard<Dn2CppMutex> lk(s.mtx);
     auto it = s.map.find(o);
     if (it != s.map.end())
         return it->second;
@@ -462,7 +462,7 @@ static Dn2CppMonitor* dn2cpp_monitor_owned(void* o, Dn2CppMonitorTable& table = 
 
 // Waits through `lk` until the calling thread has taken `mon`, at most `ms` when that is
 // not negative.
-static bool dn2cpp_monitor_wait_free(Dn2CppMonitor* mon, std::unique_lock<std::mutex>& lk, int32_t ms)
+static bool dn2cpp_monitor_wait_free(Dn2CppMonitor* mon, std::unique_lock<Dn2CppMutex>& lk, int32_t ms)
 {
     auto take = [mon, self = dn2cpp_monitor_self()] {
         uintptr_t none = 0;
@@ -552,7 +552,7 @@ static int32_t dn2cpp_monitor_acquire(Dn2CppObject* o, int32_t ms, Dn2CppMonitor
     {
         if (ms == 0)
             return 0;
-        std::unique_lock<std::mutex> lk(mon->mtx);
+        std::unique_lock<Dn2CppMutex> lk(mon->mtx);
         if (!dn2cpp_monitor_wait_free(mon, lk, ms))
             return 0;
     }
@@ -593,7 +593,7 @@ static void dn2cpp_monitor_release_owned(Dn2CppMonitor* mon)
     if (--mon->count == 0 && dn2cpp_monitor_clear_owner(mon))
     {
         // Pass through mtx first: a thread on its way to lock_cv holds it until it waits there.
-        { std::lock_guard<std::mutex> lk(mon->mtx); }
+        { std::lock_guard<Dn2CppMutex> lk(mon->mtx); }
         mon->lock_cv.notify_one();
     }
 }
@@ -669,7 +669,7 @@ int32_t dn2cpp_lock_try_enter_timeout(Dn2CppObject* lock, int32_t ms)
 static DN2CPP_FORCE_INLINE int32_t dn2cpp_monitor_wait_core(Dn2CppObject* o, int32_t ms)
 {
     Dn2CppMonitor* mon = dn2cpp_monitor_owned_or_throw(o, DN2CPP_SR_SYNCHRONIZATION_LOCK);
-    std::unique_lock<std::mutex> lk(mon->mtx);
+    std::unique_lock<Dn2CppMutex> lk(mon->mtx);
     uint32_t saved = mon->count;
     Dn2CppMonitorWaiter waiter;
 
@@ -710,7 +710,7 @@ void dn2cpp_monitor_pulse(Dn2CppObject* o)
 {
     dn2cpp_monitor_require_obj(o);
     Dn2CppMonitor* mon = dn2cpp_monitor_owned_or_throw(o, DN2CPP_SR_SYNCHRONIZATION_LOCK);
-    std::lock_guard<std::mutex> lk(mon->mtx);
+    std::lock_guard<Dn2CppMutex> lk(mon->mtx);
     if (mon->wait_head != nullptr)
         dn2cpp_monitor_release_waiter(mon, mon->wait_head);
 }
@@ -720,7 +720,7 @@ void dn2cpp_monitor_pulse_all(Dn2CppObject* o)
 {
     dn2cpp_monitor_require_obj(o);
     Dn2CppMonitor* mon = dn2cpp_monitor_owned_or_throw(o, DN2CPP_SR_SYNCHRONIZATION_LOCK);
-    std::lock_guard<std::mutex> lk(mon->mtx);
+    std::lock_guard<Dn2CppMutex> lk(mon->mtx);
     while (mon->wait_head != nullptr)
         dn2cpp_monitor_release_waiter(mon, mon->wait_head);
 }
@@ -791,7 +791,7 @@ Dn2CppTypeInfo dn2cpp_threadlocal_type =
                               &dn2cpp_threadlocal_type_obj);
 const Dn2CppType dn2cpp_threadlocal_type_obj = { { &dn2cpp_type_type }, &dn2cpp_threadlocal_type };
 
-static std::mutex& g_threadlocal_mtx = dn2cpp_never_destroyed<std::mutex>();
+static Dn2CppMutex& g_threadlocal_mtx = dn2cpp_never_destroyed<Dn2CppMutex>();
 
 // A stable, unique id for the calling thread. A plain thread_local integer (no managed
 // pointer, so no GC concern) assigned lazily from a monotonic sequence — avoids any
@@ -860,14 +860,14 @@ Dn2CppObject* dn2cpp_threadlocal_get(Dn2CppObject* o)
     auto* h = static_cast<Dn2CppThreadLocal*>(o);
     uint64_t id = dn2cpp_tls_self_id();
     {
-        std::lock_guard<std::mutex> lk(g_threadlocal_mtx);
+        std::lock_guard<Dn2CppMutex> lk(g_threadlocal_mtx);
         if (Dn2CppThreadLocalNode* n = dn2cpp_threadlocal_find(h, id))
             return n->value;
     }
     // Absent on this thread: build the initial value (factory runs lock-free). `initial`
     // stays on this frame's stack -> GC-reachable until the node holds it.
     Dn2CppObject* initial = dn2cpp_threadlocal_make_initial(h);
-    std::lock_guard<std::mutex> lk(g_threadlocal_mtx);
+    std::lock_guard<Dn2CppMutex> lk(g_threadlocal_mtx);
     // Re-check: only this thread inserts for `id`, but the factory may have re-entrantly
     // created the slot (recursive init isn't modeled as the .NET InvalidOperationException).
     if (Dn2CppThreadLocalNode* n = dn2cpp_threadlocal_find(h, id))
@@ -884,7 +884,7 @@ void dn2cpp_threadlocal_set(Dn2CppObject* o, Dn2CppObject* boxedOrRef)
 {
     auto* h = static_cast<Dn2CppThreadLocal*>(o);
     uint64_t id = dn2cpp_tls_self_id();
-    std::lock_guard<std::mutex> lk(g_threadlocal_mtx);
+    std::lock_guard<Dn2CppMutex> lk(g_threadlocal_mtx);
     if (Dn2CppThreadLocalNode* n = dn2cpp_threadlocal_find(h, id))
     {
         dn2cpp_gc_store_ref(&n->value, boxedOrRef);
@@ -901,6 +901,6 @@ int32_t dn2cpp_threadlocal_is_created(Dn2CppObject* o)
 {
     auto* h = static_cast<Dn2CppThreadLocal*>(o);
     uint64_t id = dn2cpp_tls_self_id();
-    std::lock_guard<std::mutex> lk(g_threadlocal_mtx);
+    std::lock_guard<Dn2CppMutex> lk(g_threadlocal_mtx);
     return dn2cpp_threadlocal_find(h, id) != nullptr ? 1 : 0;
 }

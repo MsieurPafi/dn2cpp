@@ -3,16 +3,20 @@
 #include <chrono>
 #ifdef __vita__
 #include "core/cond_var.h"
+#include "core/mutex.h"
 using Dn2CppBaseCondVar = radical::platform::CondVar;
+using Dn2CppMutex = radical::platform::Mutex;
 #else
 #include <condition_variable>
+#include <mutex>
 using Dn2CppBaseCondVar = std::condition_variable;
+using Dn2CppMutex = std::mutex;
 #endif
 #include <cstdint>
 #include <mutex>
 
 bool dn2cpp_on_entry_thread();
-void dn2cpp_entry_wait(const void* condition, std::unique_lock<std::mutex>& lock);
+void dn2cpp_entry_wait(const void* condition, std::unique_lock<Dn2CppMutex>& lock);
 void dn2cpp_entry_resume();
 void dn2cpp_entry_notify(const void* condition, bool runnable);
 
@@ -50,7 +54,7 @@ struct Dn2CppExternalWait
 class Dn2CppWaitCondition : public Dn2CppBaseCondVar
 {
 public:
-    void wait(std::unique_lock<std::mutex>& lock)
+    void wait(std::unique_lock<Dn2CppMutex>& lock)
     {
         if (!dn2cpp_on_entry_thread())
             return Dn2CppBaseCondVar::wait(lock);
@@ -59,7 +63,7 @@ public:
     }
 
     template<class Predicate>
-    void wait(std::unique_lock<std::mutex>& lock, Predicate ready)
+    void wait(std::unique_lock<Dn2CppMutex>& lock, Predicate ready)
     {
         if (ready())
             return;
@@ -70,7 +74,7 @@ public:
     using Dn2CppBaseCondVar::wait_for;
 
     template<class Predicate>
-    bool wait_for(std::unique_lock<std::mutex>& lock, std::chrono::milliseconds duration, Predicate ready)
+    bool wait_for(std::unique_lock<Dn2CppMutex>& lock, std::chrono::milliseconds duration, Predicate ready)
     {
         if (duration <= duration.zero())
             return Dn2CppBaseCondVar::wait_for(lock, duration, ready);
@@ -82,7 +86,7 @@ public:
     }
 
     template<class Predicate>
-    void wait_task(std::unique_lock<std::mutex>& lock, Predicate ready)
+    void wait_task(std::unique_lock<Dn2CppMutex>& lock, Predicate ready)
     {
         if (!dn2cpp_on_entry_thread())
             return Dn2CppBaseCondVar::wait(lock, ready);
