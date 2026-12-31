@@ -8,8 +8,8 @@
 #include <sys/types.h>
 #include <sys/uio.h>
 
-// Managed Interop.Sys layouts use the target pointer width, including wasm32.
-#if !defined(__EMSCRIPTEN__)
+// Managed Interop.Sys layouts use the target pointer width, including wasm32 and arm32.
+#if !defined(__EMSCRIPTEN__) && !defined(__arm__)
 static_assert(sizeof(void*) == 8, "The native Unix PAL requires 64-bit pointers");
 #endif
 

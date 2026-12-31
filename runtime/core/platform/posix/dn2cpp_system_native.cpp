@@ -412,10 +412,22 @@ void SystemNative_SysLog(int32_t priority, const char* message, const char* arg1
 #endif
 }
 
+// A 32-bit off_t (newlib) must refuse an offset it cannot hold: truncated, a write
+// at 4 GiB would land on the start of the file.
+static bool fits_off_t(int64_t value)
+{
+    if ((int64_t)(off_t)value == value)
+        return true;
+    errno = EOVERFLOW;
+    return false;
+}
+
 int32_t SystemNative_PRead(intptr_t fd, void* buffer, int32_t bufferSize, int64_t fileOffset)
 {
     if (bufferSize < 0)
         bufferSize = 0;
+    if (!fits_off_t(fileOffset))
+        return -1;
     return (int32_t)bounced_read(buffer, (size_t)bufferSize, [fd, fileOffset](void* dst, size_t cnt) {
         ssize_t n;
         while ((n = ::pread((int)fd, dst, cnt, (off_t)fileOffset)) < 0 && errno == EINTR)
@@ -427,6 +439,8 @@ int32_t SystemNative_PRead(intptr_t fd, void* buffer, int32_t bufferSize, int64_
 
 int32_t SystemNative_PWrite(intptr_t fd, const void* buffer, int32_t bufferSize, int64_t fileOffset)
 {
+    if (!fits_off_t(fileOffset))
+        return -1;
     ssize_t n;
     while ((n = ::pwrite((int)fd, buffer, (size_t)bufferSize, (off_t)fileOffset)) < 0
            && errno == EINTR)
@@ -446,6 +460,8 @@ int64_t SystemNative_PReadV(intptr_t fd, void* vectors, int32_t vectorCount, int
         // Per SEGMENT: each iovec base is its own managed buffer (the scatter list
         // comes from RandomAccess.ReadScatterAtOffset), so each is asked separately.
         int64_t at = fileOffset + total;
+        if (!fits_off_t(at))
+            return total > 0 ? total : -1;
         ssize_t n = bounced_read(vs[i].base, (size_t)vs[i].count, [fd, at](void* dst, size_t cnt) {
             ssize_t r;
             while ((r = ::pread((int)fd, dst, cnt, (off_t)at)) < 0 && errno == EINTR)
@@ -468,6 +484,8 @@ int64_t SystemNative_PWriteV(intptr_t fd, void* vectors, int32_t vectorCount, in
     int64_t total = 0;
     for (int32_t i = 0; i < vectorCount; i++)
     {
+        if (!fits_off_t(fileOffset + total))
+            return total > 0 ? total : -1;
         ssize_t n;
         while ((n = ::pwrite((int)fd, vs[i].base, (size_t)vs[i].count,
                              (off_t)(fileOffset + total))) < 0
@@ -592,6 +610,8 @@ int64_t SystemNative_WriteV(intptr_t fd, void* vectors, int32_t vectorCount)
 // PAL SeekWhence values equal the host SEEK_SET/SEEK_CUR/SEEK_END (0/1/2).
 int64_t SystemNative_LSeek(intptr_t fd, int64_t offset, int32_t whence)
 {
+    if (!fits_off_t(offset))
+        return -1;
     return (int64_t)::lseek((int)fd, (off_t)offset, whence);
 }
 
@@ -606,6 +626,8 @@ int32_t SystemNative_FSync(intptr_t fd)
 
 int32_t SystemNative_FTruncate(intptr_t fd, int64_t length)
 {
+    if (!fits_off_t(length))
+        return -1;
     int r;
     while ((r = ::ftruncate((int)fd, (off_t)length)) < 0 && errno == EINTR)
     {
@@ -667,6 +689,8 @@ int32_t SystemNative_PosixFAdvise(intptr_t fd, int64_t offset, int64_t length, i
     (void)fd; (void)offset; (void)length; (void)advice;
     return 0;
 #else
+    if (!fits_off_t(offset) || !fits_off_t(length))
+        return errno;
     int r;
     while ((r = ::posix_fadvise((int)fd, (off_t)offset, (off_t)length, advice)) == EINTR)
     {
@@ -707,6 +731,8 @@ int32_t SystemNative_FAllocate(intptr_t fd, int64_t offset, int64_t length)
     }
     return r;
 #elif defined(__linux__) && defined(FALLOC_FL_KEEP_SIZE)
+    if (!fits_off_t(offset) || !fits_off_t(length))
+        return -1;
     int r;
     while ((r = ::fallocate((int)fd, FALLOC_FL_KEEP_SIZE, (off_t)offset, (off_t)length)) < 0
            && errno == EINTR)
