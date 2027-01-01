@@ -7138,9 +7138,10 @@ int32_t dn2cpp_semaphore_wait_timeout(Dn2CppObject* s, int32_t ms); // Wait(int/
 int32_t dn2cpp_semaphore_release(Dn2CppObject* s, int32_t count); // returns the previous count
 int32_t dn2cpp_semaphore_count(Dn2CppObject* s);             // SemaphoreSlim.CurrentCount
 // SemaphoreSlim.WaitAsync([CancellationToken]) -> Task: an immediately available
-// token yields a pre-completed task; otherwise the blocking acquire escapes to
-// the worker pool and the task completes when a Release hands over a token.
-Dn2CppTask* dn2cpp_semaphore_wait_async(Dn2CppObject* s, bool cancelable = false);
+// token yields a pre-completed task; otherwise the returned waiter node completes
+// when a Release hands over a token, and no thread waits for it.
+Dn2CppTask* dn2cpp_semaphore_wait_async(Dn2CppObject* semaphore, bool cancelable, const Dn2CppTypeInfo* resultType,
+    const Dn2CppTypeInfo* nodeType, size_t nodeSize, size_t previousOffset, size_t nextOffset);
 Dn2CppTask* dn2cpp_semaphore_wait_async_timeout(Dn2CppObject* semaphore, int32_t ms,
     const Dn2CppTypeInfo* resultType, const Dn2CppTypeInfo* nodeType, size_t nodeSize, size_t prev, size_t next);
 // Retained CoreLib TaskNode helpers share the native semaphore's release/count lock.

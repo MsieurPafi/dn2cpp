@@ -2612,6 +2612,12 @@ timeout callback wins the semaphore lock before Release. On threaded hosts,
 Release grants the permit to any still-queued waiter, even when the timer
 was due but has not removed the waiter yet. Native waits share one on-demand
 clock. Both timeout and Release publish task results and native joins directly.
+WaitAsync() and WaitAsync(CancellationToken) queue the same nodes without a
+timeout, so no pool worker is held per waiter; on threaded hosts Release
+settles the cancelable ones from the pool, elsewhere from the caller's
+scheduler. A pending waiter is not a settler: a blocking wait on one
+reports a deadlock when only a finalizer or an uncounted host thread could
+release it, like a wait on a TaskCompletionSource.
 For a pending finite wait, reusable workers submit managed Post and QueueTask
 callbacks and run unbound continuations. A synchronous override can block
 the registering thread while waiting for a sibling using ConfigureAwait(false).

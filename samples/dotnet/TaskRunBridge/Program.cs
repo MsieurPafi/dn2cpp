@@ -71,6 +71,17 @@ static class Program
         return s + "/done";      // hello/done
     }
 
+    // The untimed WaitAsync overloads, without the Task<bool> of the timed ones.
+    static async Task<string> GuardedByQueuedWaiter()
+    {
+        var gate = new SemaphoreSlim(0);
+        Task plain = gate.WaitAsync(), cancelable = gate.WaitAsync(CancellationToken.None);
+        await Task.Run(() => gate.Release(2));
+        await plain;
+        await cancelable;
+        return $"semaphore waiters={gate.CurrentCount}";
+    }
+
     static void Main()
     {
         Console.WriteLine(Compute().Result);          // 5092
@@ -84,5 +95,6 @@ static class Program
         var fromResult = typeof(Task).GetMethod("FromResult");
         Console.WriteLine(ReferenceEquals(fromResult.MakeGenericMethod(typeof(int)).GetGenericMethodDefinition(),
             fromResult.MakeGenericMethod(typeof(string)).GetGenericMethodDefinition()));
+        Console.WriteLine(GuardedByQueuedWaiter().Result); // the whole program names no Task<bool>
     }
 }

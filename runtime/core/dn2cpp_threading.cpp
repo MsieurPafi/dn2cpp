@@ -1128,11 +1128,11 @@ static bool dn2cpp_semaphore_remove_waiter_locked(Dn2CppSemaphore* s, Dn2CppTask
 }
 
 static Dn2CppTask* dn2cpp_semaphore_enqueue_locked(Dn2CppSemaphore* s, const Dn2CppTypeInfo* nodeType,
-    size_t nodeSize, size_t previousOffset, size_t nextOffset)
+    size_t nodeSize, size_t previousOffset, size_t nextOffset, int32_t options = DN2CPP_TASK_ASYNC_CONTINUATIONS)
 {
     auto* task = static_cast<Dn2CppTask*>(dn2cpp_alloc(nodeSize));
     task->type = nodeType;
-    dn2cpp_task_init_promise(task, nullptr, DN2CPP_TASK_ASYNC_CONTINUATIONS);
+    dn2cpp_task_init_promise(task, nullptr, options);
     if (s->asyncHead == nullptr)
     {
         dn2cpp_gc_store_ref(&s->asyncHead, task);
@@ -1247,11 +1247,41 @@ int32_t dn2cpp_semaphore_remove_async_waiter(Dn2CppObject* o, Dn2CppTask* task,
     return dn2cpp_semaphore_remove_waiter_locked(s, task, previousOffset, nextOffset);
 }
 
+// The cancelable WaitAsync returns CoreLib's async method task, which a continuation
+// settles after Release has returned: nothing that awaits it runs inside Release.
+#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
+static void dn2cpp_semaphore_settle_async_method(void* task)
+{
+    dn2cpp_task_try_set_result(static_cast<Dn2CppTask*>(task), 1);
+}
+
+static void dn2cpp_semaphore_queue_async_method(Dn2CppTask* task)
+{
+    // There is no pool: this thread's pump settles it after Release returns.
+    dn2cpp_sched_post(&dn2cpp_semaphore_settle_async_method, task);
+}
+#else
+static void dn2cpp_semaphore_settle_async_method(Dn2CppObject*, Dn2CppObject* task)
+{
+    dn2cpp_task_try_set_result(reinterpret_cast<Dn2CppTask*>(task), 1);
+}
+
+static void dn2cpp_semaphore_queue_async_method(Dn2CppTask* task)
+{
+    static Dn2CppDelegate runner{{&dn2cpp_object_type}, nullptr,
+        reinterpret_cast<void*>(&dn2cpp_semaphore_settle_async_method), nullptr, nullptr, nullptr, nullptr, false};
+    dn2cpp_threadpool_queue(&runner, reinterpret_cast<Dn2CppObject*>(task));
+}
+#endif
+
 int32_t dn2cpp_semaphore_release(Dn2CppObject* o, int32_t count)
 {
     auto* s = static_cast<Dn2CppSemaphore*>(o);
     int prev;
     Dn2CppCont* ready = nullptr;
+    Dn2CppTask* methods = nullptr; // granted tasks that CoreLib settles from a pool continuation
+    Dn2CppTask* lastMethod = nullptr;
+    size_t link = 0;
     {
         std::lock_guard<Dn2CppMutex> lk(s->m);
         prev = s->count;
@@ -1281,11 +1311,26 @@ int32_t dn2cpp_semaphore_release(Dn2CppObject* o, int32_t count)
             constexpr bool acquired = true;
 #endif
             if (acquired) --s->count;
+            if (!(task->creationOptions & DN2CPP_TASK_ASYNC_CONTINUATIONS))
+            {
+                link = s->nextOffset;
+                if (lastMethod == nullptr) methods = task;
+                else dn2cpp_semaphore_set_waiter_link(lastMethod, link, task);
+                lastMethod = task;
+                continue;
+            }
             dn2cpp_task_try_set_result_deferred(task, acquired, &ready);
         }
     }
     for (int32_t i = 0; i < count; i++)
         s->cv.notify_one();
+    while (methods != nullptr)
+    {
+        auto* task = methods;
+        methods = dn2cpp_semaphore_waiter_link(task, link);
+        dn2cpp_semaphore_set_waiter_link(task, link, nullptr);
+        dn2cpp_semaphore_queue_async_method(task);
+    }
     // Statuses are published in FIFO order under s->m; callbacks may reenter it.
     dn2cpp_task_dispatch_deferred(ready);
     return prev;
@@ -1299,33 +1344,23 @@ int32_t dn2cpp_semaphore_count(Dn2CppObject* o)
 }
 
 // SemaphoreSlim.WaitAsync([CancellationToken]) -> Task. An immediately available
-// token completes synchronously with a pre-completed task — the common case for
-// BufferedFileStreamStrategy's per-stream I/O serialization semaphore, whose
-// callers await the acquire back-to-back. A contended acquire escapes the real
-// blocking wait to the worker pool (dn2cpp_pool_submit, the Task.Run machinery):
-// the returned task completes when a Release hands over a token, and the pool
-// item's g_inflight_async_tasks count keeps an awaiting task_block asleep rather
-// than deadlock-failing. FIFO fairness across concurrent pending waiters is not
-// modeled (whichever blocked worker wakes first wins), matching the
-// correctness-first minimal model.
-static uint64_t dn2cpp_run_semaphore_wait(Dn2CppObject* sem)
+// token completes synchronously with a pre-completed task. A contended acquire
+// joins the FIFO of waiter nodes that Release settles. It must not hold a worker:
+// enough waiters would occupy the whole pool, and the holder could then never
+// resume to release. The cancelable overload returns CoreLib's async method task,
+// whose continuations may run inline.
+Dn2CppTask* dn2cpp_semaphore_wait_async(Dn2CppObject* o, bool cancelable, const Dn2CppTypeInfo* resultType,
+    const Dn2CppTypeInfo* nodeType, size_t nodeSize, size_t previousOffset, size_t nextOffset)
 {
-    dn2cpp_semaphore_wait(sem);
-    return 0;
-}
-
-Dn2CppTask* dn2cpp_semaphore_wait_async(Dn2CppObject* o, bool cancelable)
-{
+    dn2cpp_null_check(o);
     auto* s = static_cast<Dn2CppSemaphore*>(o);
+    std::lock_guard<Dn2CppMutex> lk(s->m);
+    if (s->count > 0)
     {
-        std::lock_guard<Dn2CppMutex> lk(s->m);
-        if (s->count > 0)
-        {
-            s->count--;
-            return dn2cpp_task_completed();
-        }
+        s->count--;
+        return dn2cpp_task_stamp(dn2cpp_task_completed(), resultType);
     }
-    return dn2cpp_pool_submit(o, &dn2cpp_run_semaphore_wait,
+    return dn2cpp_semaphore_enqueue_locked(s, nodeType, nodeSize, previousOffset, nextOffset,
         cancelable ? 0 : DN2CPP_TASK_ASYNC_CONTINUATIONS);
 }
 

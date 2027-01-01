@@ -470,6 +470,7 @@ static class Program
         NullReceivers.Program.__GateEntry();
         ReadPhaseWhileCallbackWaits();
         ReadPostPhaseExceptions();
+        UntimedAsyncWaiters();
     }
 
     static void ReadPhaseWhileCallbackWaits()
@@ -531,5 +532,61 @@ static class Program
             + " distinct=" + !ReferenceEquals(callerFailure, workerFailure)
             + " phase=" + barrier.CurrentPhaseNumber
             + " assembly=" + exceptionType.Assembly.GetName().Name + " entries=" + typeEntries);
+    }
+
+    [ThreadStatic] static bool t_releasing;
+
+    sealed class InlineContext : SynchronizationContext
+    {
+        public override void Post(SendOrPostCallback d, object state) => d(state);
+    }
+
+    // More untimed waiters than the pool has workers: each holder needs one to resume
+    // on before it can release.
+    static void UntimedAsyncWaiters()
+    {
+        Console.WriteLine("== untimed async waiters ==");
+        var gate = new SemaphoreSlim(1);
+        var source = new CancellationTokenSource();
+        int entered = 0;
+        var waiters = new Task[256];
+        for (int i = 0; i < waiters.Length; i++)
+        {
+            bool cancelable = i % 2 != 0;
+            waiters[i] = Task.Run(async () =>
+            {
+                await (cancelable ? gate.WaitAsync(source.Token) : gate.WaitAsync());
+                try { await Task.Yield(); entered++; }
+                finally { gate.Release(); }
+            });
+        }
+        bool completed = Task.WhenAll(waiters).Wait(TimeSpan.FromSeconds(20));
+        Console.WriteLine($"untimed async waiters: {completed}:{entered}:{gate.CurrentCount}");
+
+        var pending = new SemaphoreSlim(0);
+        var first = pending.WaitAsync();
+        var second = pending.WaitAsync(source.Token);
+        bool queued = !first.IsCompleted && !second.IsCompleted;
+        pending.Release();
+        bool ordered = first.IsCompleted && !second.IsCompleted;
+        pending.Release();
+        // .NET settles a cancelable wait from a continuation that runs after Release returns.
+        bool settled = second.Wait(TimeSpan.FromSeconds(20));
+        Console.WriteLine($"untimed async order: {queued}:{ordered}:{settled}:{pending.CurrentCount}");
+
+        bool ranInside = false;
+        async Task Observe()
+        {
+            SynchronizationContext.SetSynchronizationContext(new InlineContext());
+            await pending.WaitAsync(source.Token);
+            ranInside = t_releasing;
+        }
+        var previous = SynchronizationContext.Current;
+        var observer = Observe();
+        SynchronizationContext.SetSynchronizationContext(previous);
+        t_releasing = true;
+        pending.Release();
+        t_releasing = false;
+        Console.WriteLine($"cancelable waiter resumes inside Release: {observer.Wait(TimeSpan.FromSeconds(20))}:{ranInside}");
     }
 }

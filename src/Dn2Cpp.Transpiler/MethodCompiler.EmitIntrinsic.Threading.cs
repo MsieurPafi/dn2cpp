@@ -390,8 +390,8 @@ internal sealed partial class MethodCompiler
                 EmitTimedSemaphoreWait(sig.ReturnType);
                 return true;
             // WaitAsync() / WaitAsync(CancellationToken) -> Task: an immediate
-            // acquire yields a pre-completed task; a contended acquire escapes the
-            // blocking wait to the worker pool (see dn2cpp_semaphore_wait_async).
+            // acquire yields a pre-completed task; a contended acquire queues the
+            // same waiter node as the timed overload, without holding a thread.
             // The CancellationToken is not honored (dropped), mirroring the sync
             // Wait; the TimeSpan and timed cancellation overloads stay unmapped.
             case ("System.Threading.SemaphoreSlim", "WaitAsync")
@@ -404,7 +404,10 @@ internal sealed partial class MethodCompiler
                     cancelable = $"({token.Expr}).source != nullptr";
                 }
                 var o = Pop();
-                PushStampedTask($"dn2cpp_semaphore_wait_async((Dn2CppObject*)({o.Expr}), {cancelable})", sig.ReturnType);
+                var node = _c.RequireTimedSemaphoreWaiterNode();
+                Push(StackKind.Ref, "Dn2CppTask*",
+                    $"dn2cpp_semaphore_wait_async((Dn2CppObject*)({o.Expr}), {cancelable}, {TaskTypeInfo(sig.ReturnType)}, "
+                    + $"&{node.CppTypeInfoName}, sizeof({node.CppStructName}), {SemaphoreWaiterOffsets(node)})");
                 return true;
             }
             case ("System.Threading.EventWaitHandle", ".ctor") when IsUnnamedEventConstructor(sig):
