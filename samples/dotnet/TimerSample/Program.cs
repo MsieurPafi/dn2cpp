@@ -1,5 +1,6 @@
 using System;
 using System.Threading;
+using System.Threading.Tasks;
 
 // System.Threading.Timer. Firing is timing-based, so a latch gates main until the expected
 // number of fires has happened and only stable facts are printed — never a timing-dependent
@@ -25,6 +26,7 @@ static class Program
         if (args.Length != 0 && args[0] == "before-argument-fields")
             return;
         TimerValidationSubset.__GateEntry();
+        CallbackTails();
     }
 
     // An Infinite period never re-fires, so the count is stable once the latch trips and
@@ -178,4 +180,46 @@ static class Program
         Console.WriteLine($"provider disposed change={changed}");  // provider disposed change=False
     }
 
+    // A callback returns before the work it queued can run, and its thread pumps nothing.
+    static void CallbackTails()
+    {
+        Console.WriteLine("== timer callback tails ==");
+        Tail("timer settled continuation", OnTimer,
+            done => Task.CompletedTask.ContinueWith(_ => done.Set(), TaskScheduler.Default));
+        Tail("timer async delay", OnTimer, async done => { await Task.Delay(10); done.Set(); });
+        Tail("timer async yield", OnTimer, async done => { await Task.Yield(); done.Set(); });
+        Tail("cancel settled continuation", OnCancelAfter,
+            done => Task.CompletedTask.ContinueWith(_ => done.Set(), TaskScheduler.Default));
+        DisposeFromAwaitedTail();
+        Console.WriteLine("timer callback tails end");
+    }
+
+    // The callback blocks on a tail that disposes the callback's own timer.
+    static void DisposeFromAwaitedTail()
+    {
+        using var done = new ManualResetEventSlim();
+        Timer timer = null!;
+        async Task Stop() { await Task.Yield(); timer.Dispose(); }
+        timer = new Timer(_ => { Stop().GetAwaiter().GetResult(); done.Set(); });
+        timer.Change(10, Timeout.Infinite);
+        Console.WriteLine($"timer dispose in awaited tail ran={done.Wait(10000)}");
+    }
+
+    static IDisposable OnTimer(Action callback) =>
+        new Timer(_ => callback(), null, 10, Timeout.Infinite);
+
+    static IDisposable OnCancelAfter(Action callback)
+    {
+        var source = new CancellationTokenSource();
+        source.Token.Register(callback);
+        source.CancelAfter(10);
+        return source;
+    }
+
+    static void Tail(string name, Func<Action, IDisposable> arm, Action<ManualResetEventSlim> callback)
+    {
+        using var done = new ManualResetEventSlim();
+        using var armed = arm(() => callback(done));
+        Console.WriteLine($"{name} ran={done.Wait(10000)}");
+    }
 }

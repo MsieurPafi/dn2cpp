@@ -2822,11 +2822,17 @@ static void dn2cpp_timer_sync_principal(Dn2CppManagedTimer* t)
 // or block). A Change during the wait bumps `generation` and reschedules; Dispose wakes
 // it and ends the loop. After a fire, a positive periodMs re-arms; otherwise the timer
 // goes idle (a one-shot fires exactly once until a later Change).
-static void dn2cpp_timer_thread(Dn2CppManagedTimer* t)
+//
+// `cell` is a pinned root the thread owns: until the thread is registered nothing else
+// has to keep the timer alive, and its owner may already have dropped it.
+static void dn2cpp_timer_thread(Dn2CppManagedTimer** cell)
 {
     Dn2CppGCThread guard; // it invokes managed callbacks -> must be GC-registered
-    dn2cpp_timer_principal_mark_self(); // a blocking TimerCallback is not its own principal
+    Dn2CppManagedTimer* t = *cell; // the loop below keeps it on this scanned stack
+    dn2cpp_timer_callback_thread_init(); // a blocking TimerCallback is not its own principal
     std::unique_lock<Dn2CppMutex> lk(t->m);
+    *cell = nullptr;
+    dn2cpp_free_pinned(cell);
     while (!t->disposed)
     {
         if (t->dueMs < 0)
@@ -2919,12 +2925,10 @@ static Dn2CppObject* dn2cpp_timer_new_with_type(Dn2CppTypeInfo* type,
         t->counted = true;
         dn2cpp_timer_principal_join();
     }
-    // Capturing the GC-allocated `t` (see dn2cpp_cts_cancel_after in dn2cpp_tasks.cpp):
-    // a std::thread closure block is `operator new` memory, not a GC
-    // root. It is sound here because the timer loop re-reads `t`'s fields around every
-    // wait, so `t` itself stays in a callee-saved register the collector scans — not
-    // because capturing it is safe. A timer whose thread ever went to sleep holding
-    // nothing but the capture would need CancelAfter's pinned cell.
+    // A std::thread closure block is `operator new` memory, not a GC root, so the thread
+    // receives the timer through a pinned cell (see dn2cpp_timer_thread).
+    auto** cell = static_cast<Dn2CppManagedTimer**>(dn2cpp_alloc_pinned(sizeof(Dn2CppManagedTimer*)));
+    dn2cpp_gc_store_ref(cell, t);
     // Publish threadId/handle under t->m with the spawn in the same critical section: the
     // timer thread's first act is to take t->m, so an immediate (dueMs == 0) fire cannot
     // see them unset and self-Dispose against a stale identity test — which would join its
@@ -2934,10 +2938,12 @@ static Dn2CppObject* dn2cpp_timer_new_with_type(Dn2CppTypeInfo* type,
         std::lock_guard<Dn2CppMutex> lk(t->m);
         try
         {
-            th = new std::thread([t] { dn2cpp_timer_thread(t); });
+            th = new std::thread([cell] { dn2cpp_timer_thread(cell); });
         }
         catch (...)
         {
+            *cell = nullptr;
+            dn2cpp_free_pinned(cell);
             // No thread was started (a native host can refuse one; on wasm the ctor always
             // throws). Take the +1 back down — nothing else ever will, and a leaked count
             // disarms the defeated-wait report for the rest of the process, turning every
@@ -3042,7 +3048,8 @@ int32_t dn2cpp_timer_change(Dn2CppObject* o, int64_t dueMs, int64_t periodMs)
 // stricter than real .NET, which does not guarantee an in-flight callback has finished;
 // joining keeps the gate deterministic.) If the callback itself calls Dispose, joining
 // self would deadlock — detect that by comparing thread ids and detach instead, letting
-// the loop exit on the disposed flag once the callback returns. Always returns 1.
+// the loop exit on the disposed flag once the callback returns. The same goes for work a
+// callback left to the deadline service: that callback may be blocked on it. Always returns 1.
 // Dispose is the other principal transition: a pending fire that will now never
 // happen leaves the settler set here, synchronously — a defeated wait re-reads its
 // verdict at the Dispose, not at some later thread teardown. A callback in flight keeps
@@ -3052,7 +3059,7 @@ int32_t dn2cpp_timer_dispose(Dn2CppObject* o)
 {
     auto* t = static_cast<Dn2CppManagedTimer*>(o);
     std::thread* th;
-    std::thread::id tid;
+    bool join;
     {
         std::unique_lock<Dn2CppMutex> lk(t->m);
         t->disposed = true;
@@ -3062,18 +3069,18 @@ int32_t dn2cpp_timer_dispose(Dn2CppObject* o)
         // Disposes only one joins the thread.
         th = static_cast<std::thread*>(t->handle);
         t->handle = nullptr;
-        tid = t->threadId;
+        join = t->threadId != std::this_thread::get_id() && !(t->inCallback && dn2cpp_on_deadline_post_worker());
         t->cv.notify_one();
-        if (th != nullptr && tid != std::this_thread::get_id())
+        if (th != nullptr && join)
             t->cv.wait(lk, [t] { return !t->inCallback; });
     }
     // The join stays OUTSIDE t->m — the timer thread holds it around every wait.
     if (th != nullptr)
     {
-        if (std::this_thread::get_id() == tid)
-            th->detach(); // Dispose() called from the callback — cannot join self
-        else
+        if (join)
             th->join();
+        else
+            th->detach();
         delete th;
     }
     return 1;

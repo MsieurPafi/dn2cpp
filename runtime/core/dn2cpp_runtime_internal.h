@@ -77,6 +77,9 @@ void dn2cpp_paramthread_invoke_state(Dn2CppObject* del, Dn2CppObject* arg, Dn2Cp
 void dn2cpp_timer_principal_join();
 void dn2cpp_timer_principal_leave(int count = 1);
 void dn2cpp_timer_principal_mark_self();
+void dn2cpp_timer_callback_thread_init();
+// True on a thread that runs what timer and deadline callbacks left behind.
+bool dn2cpp_on_deadline_post_worker();
 
 // (dn2cpp_gc.cpp) Thread-exit release of the thread-static block and the
 // context slots — called from ~Dn2CppGCThread below on every

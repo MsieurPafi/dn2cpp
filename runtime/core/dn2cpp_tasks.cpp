@@ -876,9 +876,13 @@ struct Dn2CppScheduler
 #if !defined(__EMSCRIPTEN__) || defined(__EMSCRIPTEN_PTHREADS__)
     // A foreign completer must check the registering thread's host affinity.
     const bool runtime_thread = Dn2CppGCThread::active;
-    // Only the deadline callback service sets this, before publishing any
-    // continuation from the worker. Its ordinary resumptions have no affinity.
+    // Set before the thread publishes any continuation, on the workers of the
+    // deadline callback service and on timer threads. Their ordinary
+    // resumptions have no affinity and go to that service.
     bool deadline_callback_owner = false;
+    // Only what a timer callback leaves for its own thread is redirected. The
+    // awaiters it completes keep the queue of the thread that registered them.
+    bool timer_thread = false;
 #endif
     std::atomic<bool> pool_local_principal{false}; // transitions under mtx; read by pool wait
     // An idle worker sleeps on its own variable under g_pool_mtx. Targeted
@@ -951,6 +955,9 @@ struct Dn2CppTimedTaskWait
 // Nothing else roots a scheduler: the run queue's continuations and the timer
 // entries are kept reachable through g_pending_conts / g_pending_timers below.
 static thread_local Dn2CppScheduler* t_sched_ptr = nullptr;
+// Kept apart from the scheduler: most timer callbacks queue nothing, and a
+// scheduler allocated for every timer thread would never be reclaimed.
+static thread_local bool t_runs_timer_callbacks = false;
 
 // Every scheduler ever created. A blocked drain's verdict depends on state that is not
 // its own task's — the principal set — and nothing about a principal LEAVING touches the
@@ -967,6 +974,9 @@ static Dn2CppScheduler* dn2cpp_sched_self()
     if (t_sched_ptr == nullptr)
     {
         t_sched_ptr = new Dn2CppScheduler();
+#if !defined(__EMSCRIPTEN__) || defined(__EMSCRIPTEN_PTHREADS__)
+        t_sched_ptr->deadline_callback_owner = t_sched_ptr->timer_thread = t_runs_timer_callbacks;
+#endif
         std::lock_guard<Dn2CppMutex> lk(g_sched_registry_mtx);
         g_sched_registry.push_back(t_sched_ptr);
     }
@@ -1435,6 +1445,24 @@ static bool dn2cpp_is_deadline_callback_owner(const Dn2CppScheduler* s)
 #endif
 }
 
+// A timer thread runs callbacks and never pumps a run queue of its own: what a
+// callback leaves behind (a continuation on a settled task, the tail of an
+// async callback) goes to the driven service, like a deadline callback's.
+void dn2cpp_timer_callback_thread_init()
+{
+    dn2cpp_timer_principal_mark_self();
+    t_runs_timer_callbacks = true;
+}
+
+bool dn2cpp_on_deadline_post_worker()
+{
+#if !defined(__EMSCRIPTEN__) || defined(__EMSCRIPTEN_PTHREADS__)
+    return t_sched_ptr != nullptr && t_sched_ptr->deadline_callback_owner && !t_sched_ptr->timer_thread;
+#else
+    return false;
+#endif
+}
+
 static bool dn2cpp_sched_unbound(const Dn2CppCont* c)
 {
     return !c->capturedContext && c->fn != &dn2cpp_noop_cont;
@@ -1773,7 +1801,7 @@ static uint8_t dn2cpp_completion_dispatch()
     if (auto* drain = Dn2CppJoinDrain::active)
         return drain->workerDispatch;
     if (Dn2CppResumeScope::current() == Dn2CppResumeMode::Deadline
-        || (t_sched_ptr != nullptr && t_sched_ptr->deadline_callback_owner))
+        || dn2cpp_on_deadline_post_worker())
         return DN2CPP_WORKER_UNBOUND;
 #endif
     return 0;
@@ -2739,7 +2767,14 @@ static void dn2cpp_deadline_post_worker()
             --g_deadline_post_available;
             dn2cpp_deadline_offer_post_locked();
             lock.unlock();
-            dn2cpp_sched_invoke_cont(c);
+            try
+            {
+                dn2cpp_sched_invoke_cont(c);
+            }
+            catch (const Dn2CppException& exception)
+            {
+                dn2cpp_abort_unhandled_exception(exception.obj);
+            }
             dn2cpp_thread_contexts_reset();
             dn2cpp_timer_principal_leave();
             lock.lock();
@@ -4466,7 +4501,7 @@ static void dn2cpp_cts_timer_thread(Dn2CppCancelSource** cell)
     Dn2CppGCThread guard;             // register the stack; the cell is what roots the source
     Dn2CppCtsTimerPrincipal principal; // leaves the settler set last (see above)
     Dn2CppCtsTimerRoot root{ cell };  // released last, and on unwind
-    t_on_timer_thread = true;         // this thread is its own deadlock-test exemption
+    dn2cpp_timer_callback_thread_init();
     for (;;)
     {
         std::unique_lock<Dn2CppMutex> lk(g_cts_mtx);

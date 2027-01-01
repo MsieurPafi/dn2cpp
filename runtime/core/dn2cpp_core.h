@@ -3936,8 +3936,8 @@ struct Dn2CppTaskEntryScope
 // never settle, and nothing that could observe them survives an unload.
 // Idempotent, and after a clean quiesce a later submit or finalizable
 // allocation restarts the threads; a later Parallel loop joins its own. Threads
-// the managed program owns — running System.Threading.Thread bodies, undisposed
-// Timers — are its own to stop, as in .NET. extern "C": host-facing ABI,
+// the managed program owns — running System.Threading.Thread bodies, Timers
+// undisposed or whose callback still runs — are its own to stop, as in .NET. extern "C": host-facing ABI,
 // dlsym'd by dlopen hosts before they close the library.
 extern "C" DN2CPP_RT_EXPORT int32_t dn2cpp_runtime_quiesce(int32_t timeout_ms);
 // The exit path of a generated executable's `main`, and the lowering of
