@@ -23,8 +23,10 @@ suspected.
 - `alloc.c`, `allchblk.c`, `malloc.c` and `include/private/gc_priv.h` add the
   opt-in `GC_LARGE_REGIONS=<bytes>` for heaps with a fixed ceiling. Objects of
   that size or more get heap sections of their own, sized to fit, which smaller
-  objects enter only once the heap cannot grow for them (a leftover under a
-  quarter of the threshold stays open to them). At most 128 separate sections
+  objects enter only once the system refuses memory for them, once the limit of
+  `GC_set_max_heap_size` would fail their allocation, or once the client leaves
+  that limit unchanged through three close "Trying to continue" warnings (a
+  leftover under a quarter of the threshold stays open to them). At most 128 separate sections
   are recorded, adjacent ones counting as one; later ones are ordinary heap.
   The heap collects before it expands, also in incremental mode, and collects
   twice before the first allocation failure. A request that got two sections

@@ -1572,6 +1572,40 @@ GC_INNER void GC_scratch_recycle_inner(void *ptr, size_t bytes)
   STATIC GC_bool GC_expanding_for_large = FALSE;
 #endif
 
+#ifdef GC_LARGE_REGIONS
+  STATIC GC_bool GC_system_refused = FALSE;
+                        /* The latest heap expansion failed for want of */
+                        /* memory, not because of GC_max_heapsize.      */
+
+  /* Open the large sections to small objects, for good.    */
+  STATIC void GC_open_large_regions(void)
+  {
+    GC_heap_is_capped = TRUE;
+    WARN("Large sections opened to small objects\n", 0);
+  }
+
+  /* Whether the client has kept limit, the value of GC_max_heapsize before */
+  /* this warning, through three warnings in a row with less than an eighth */
+  /* of the heap allocated from each to the next.  Then nearly every        */
+  /* shortage costs a full collection.                                      */
+  STATIC GC_bool GC_limit_is_kept(word limit)
+  {
+    static unsigned warnings = 0;
+    static word last_allocd = 0;
+    word allocd = GC_bytes_allocd + GC_bytes_allocd_before_gc;
+
+    if (GC_max_heapsize != limit) {
+      warnings = 0;
+    } else if (allocd - last_allocd >= GC_heapsize / 8) {
+      warnings = 1;
+    } else {
+      warnings++;
+    }
+    last_allocd = allocd;
+    return warnings >= 3;
+  }
+#endif
+
 GC_INNER GC_bool GC_expand_hp_inner(word n)
 {
     size_t bytes;
@@ -1583,6 +1617,9 @@ GC_INNER GC_bool GC_expand_hp_inner(word n)
     GC_ASSERT(GC_page_size != 0);
     if (n < MINHINCR) n = MINHINCR;
     bytes = ROUNDUP_PAGESIZE((size_t)n * HBLKSIZE);
+#   ifdef GC_LARGE_REGIONS
+      GC_system_refused = FALSE;
+#   endif
     if (GC_max_heapsize != 0
         && (GC_max_heapsize < (word)bytes
             || GC_heapsize > GC_max_heapsize - (word)bytes)) {
@@ -1600,6 +1637,9 @@ GC_INNER GC_bool GC_expand_hp_inner(word n)
 #   endif
     /* else */ space = GET_MEM(bytes);
     if (EXPECT(NULL == space, FALSE)) {
+#       ifdef GC_LARGE_REGIONS
+          GC_system_refused = TRUE;
+#       endif
         WARN("Failed to expand heap by %" WARN_PRIuPTR " KiB\n", bytes >> 10);
         return(FALSE);
     }
@@ -1778,19 +1818,26 @@ GC_INNER GC_bool GC_collect_or_expand(word needed_blocks,
       GC_expanding_for_large = large;
 #   endif
     expanded = GC_expand_hp_inner(blocks_to_get);
-#   ifdef GC_LARGE_REGIONS
-      if (!expanded && !large && !GC_heap_is_capped) {
-        /* The usual step is refused: open the large sections now.  The     */
-        /* last pages of the system go to block headers, without which no   */
-        /* free block can be split.                                         */
-        GC_heap_is_capped = TRUE;
-        expanded = TRUE; /* search again */
-      }
-#   endif
-    if (!expanded && blocks_to_get != needed_blocks)
+    if (!expanded && blocks_to_get != needed_blocks
+#       ifdef GC_LARGE_REGIONS
+          /* The last pages of the system go to block headers, without      */
+          /* which no free block can be split.                              */
+          && (large || GC_heap_is_capped || !GC_system_refused)
+#       endif
+       )
       expanded = GC_expand_hp_inner(needed_blocks);
 #   ifdef GC_LARGE_REGIONS
       GC_expanding_for_large = FALSE;
+      /* The large sections open once the system has no more memory.  The   */
+      /* limit of GC_set_max_heap_size is met earlier and the client can    */
+      /* raise it, so there they open only where the allocation would fail, */
+      /* or below, once the client is seen to keep its limit.               */
+      if (!expanded && !large && !GC_heap_is_capped
+          && (GC_system_refused
+              || (gc_not_stopped && GC_fail_count >= GC_max_retries))) {
+        GC_open_large_regions();
+        expanded = TRUE; /* search again */
+      }
 #   endif
     if (!expanded) {
       if (gc_not_stopped == FALSE) {
@@ -1798,7 +1845,15 @@ GC_INNER GC_bool GC_collect_or_expand(word needed_blocks,
         GC_gcollect_inner();
         GC_ASSERT(GC_bytes_allocd == 0);
       } else if (GC_fail_count++ < GC_max_retries) {
+#       ifdef GC_LARGE_REGIONS
+          word limit = GC_max_heapsize;
+#       endif
+
         WARN("Out of Memory!  Trying to continue...\n", 0);
+#       ifdef GC_LARGE_REGIONS
+          if (!large && !GC_heap_is_capped && GC_limit_is_kept(limit))
+            GC_open_large_regions();
+#       endif
         GC_gcollect_inner();
       } else {
 #       if !defined(AMIGA) || !defined(GC_AMIGA_FASTALLOC)
