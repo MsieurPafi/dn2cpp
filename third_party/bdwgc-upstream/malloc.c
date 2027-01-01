@@ -65,6 +65,17 @@ GC_INNER ptr_t GC_alloc_large(size_t lb, int k, unsigned flags)
 #   endif
     while (0 == h && GC_collect_or_expand(n_blocks, flags != 0, retry)) {
         h = GC_allochblk(lb, k, flags);
+#       ifdef GC_LARGE_REGIONS
+          /* A large section is sized to fit, so one black-listed page     */
+          /* rejects it.  After two of them, or if the heap cannot grow,   */
+          /* take the page where no clean block fits: asking on would fill */
+          /* the memory with sections that hold nothing, or fail.          */
+          if (0 == h && GC_large_section_added > 1) {
+            GC_accept_black_listed = TRUE;
+            h = GC_allochblk(lb, k, flags);
+            GC_accept_black_listed = FALSE;
+          }
+#       endif
         retry = TRUE;
     }
 #   ifdef GC_LARGE_REGIONS

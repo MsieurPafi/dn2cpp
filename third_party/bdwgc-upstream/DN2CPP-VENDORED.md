@@ -26,13 +26,15 @@ suspected.
   objects enter only once the system refuses memory for them, once the limit of
   `GC_set_max_heap_size` would fail their allocation, or once the client leaves
   that limit unchanged through three close "Trying to continue" warnings (a
-  leftover under a quarter of the threshold stays open to them). At most 128 separate sections
-  are recorded, adjacent ones counting as one; later ones are ordinary heap.
-  The heap collects before it expands, also in incremental mode, and collects
-  twice before the first allocation failure. A request that got two sections
-  accepts a black-listed page. `GC_LARGE_GET_MEM=<function>` names the source of
-  those sections: `struct hblk *f(size_t bytes)`, zero-filled, NULL on refusal,
-  called with the GC lock held. Without the define the behavior is unchanged.
+  leftover under a quarter of the threshold stays open to them). At most 128
+  separate sections are recorded, adjacent ones counting as one; later ones are
+  ordinary heap. The heap collects before it expands, also in incremental mode,
+  and collects twice before the first allocation failure. A request that got two
+  sections, or that the heap cannot grow for, accepts a black-listed page where
+  no clean block fits.
+  `GC_LARGE_GET_MEM=<function>` names the source of those sections:
+  `struct hblk *f(size_t bytes)`, zero-filled, NULL on refusal, called with the
+  GC lock held. Without the define the behavior is unchanged.
 
 - `allchblk.c` keeps a free block on the list of its size when the memory for
   its new block headers is refused. Upstream drops it while still marked free,

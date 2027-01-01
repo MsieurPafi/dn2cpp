@@ -1853,8 +1853,14 @@ GC_INNER GC_bool GC_collect_or_expand(word needed_blocks,
 #       ifdef GC_LARGE_REGIONS
           if (!large && !GC_heap_is_capped && GC_limit_is_kept(limit))
             GC_open_large_regions();
+          if (large) GC_large_section_added = 2;
 #       endif
         GC_gcollect_inner();
+#     ifdef GC_LARGE_REGIONS
+      } else if (large && GC_large_section_added < 2) {
+        /* No retries, or an earlier request used them up: search again.    */
+        GC_large_section_added = 2;
+#     endif
       } else {
 #       if !defined(AMIGA) || !defined(GC_AMIGA_FASTALLOC)
 #         ifdef USE_MUNMAP

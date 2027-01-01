@@ -2296,7 +2296,10 @@ GC_INNER void GC_freehblk(struct hblk * p);
                         /* The heap can't grow for a small object: they */
                         /* may use the large ones' sections.            */
   GC_EXTERN unsigned GC_large_section_added;
-                        /* Sections the current request has got.        */
+                        /* Sections the current request has got, or 2   */
+                        /* once the heap cannot grow for it.            */
+  GC_EXTERN GC_bool GC_accept_black_listed;
+                        /* The search may take black-listed pages.      */
 #endif
 
 GC_INNER GC_bool GC_expand_hp_inner(word n);

@@ -422,16 +422,12 @@ STATIC struct hblk * GC_free_block_ending_at(struct hblk *h)
                  && (needed) < GC_LARGE_REGIONS && !GC_heap_is_capped \
                  && GC_in_large_region(h))
 
-  /* A large section is sized to fit, so one black-listed page rejects it. */
-  /* Once a request got two of them, take the page: asking on would fill   */
-  /* the memory with sections that hold nothing.                           */
   GC_INNER unsigned GC_large_section_added = 0;
-# define ACCEPT_BLACK_LISTED(sz) \
-                (GC_large_section_added > 1 && (sz) >= (signed_word)GC_LARGE_REGIONS)
+  GC_INNER GC_bool GC_accept_black_listed = FALSE;
 #else
 # define SAME_REGION_KIND(h1, h2) TRUE
 # define KEPT_FOR_LARGE(h, avail, needed) FALSE
-# define ACCEPT_BLACK_LISTED(sz) FALSE
+# define GC_accept_black_listed FALSE
 #endif /* GC_LARGE_REGIONS */
 
 /* Add hhdr to the appropriate free list.               */
@@ -911,7 +907,7 @@ GC_allochblk_nth(size_t sz, int kind, unsigned flags, int n, int may_split)
               } else if ((size_needed > (signed_word)BL_LIMIT
                           && orig_avail - size_needed
                              > (signed_word)BL_LIMIT)
-                         || ACCEPT_BLACK_LISTED(size_needed)) {
+                         || GC_accept_black_listed) {
                 /* Punt, since anything else risks unreasonable heap growth. */
                 if (++GC_large_alloc_warn_suppressed
                     >= GC_large_alloc_warn_interval) {
