@@ -10860,7 +10860,13 @@ static int32_t dn2cpp_collect_props(const Dn2CppTypeInfo* type, int32_t flags, D
     Dn2CppString* name = nullptr)
 {
     int32_t n = 0;
-    Dn2CppWalkList<Dn2CppMetadataHandle<Dn2CppPropInfo>, 64> seen;
+    // The name is kept beside the handle: every read through a packed handle decodes its row.
+    struct Seen
+    {
+        Dn2CppMetadataHandle<Dn2CppPropInfo> property;
+        const char* name;
+    };
+    Dn2CppWalkList<Seen, 64> seen;
     for (const Dn2CppTypeInfo* ti = type; ti != nullptr; ti = dn2cpp_data_member_base(ti))
     {
         dn2cpp_require_metadata(ti);
@@ -10870,14 +10876,16 @@ static int32_t dn2cpp_collect_props(const Dn2CppTypeInfo* type, int32_t flags, D
             const auto row = p.operator->();
             if (!dn2cpp_member_matches(row->attrs, flags, inherited))
                 return;
-            bool hidden = false;
-            for (int32_t s = 0; s < seen.size() && !hidden; s++)
-                hidden = std::strcmp(seen[s]->name, row->name) == 0 && dn2cpp_props_sig_equal(seen[s], p, type);
-            if (hidden)
-                return;
-            seen.push_back(p);
+            // Hiding needs equal names, so a property the filter drops hides nothing.
             if (name != nullptr && !dn2cpp_member_name_matches(row->name, name, flags, true))
                 return;
+            bool hidden = false;
+            for (int32_t s = 0; s < seen.size() && !hidden; s++)
+                hidden = std::strcmp(seen[s].name, row->name) == 0
+                    && dn2cpp_props_sig_equal(seen[s].property, p, type);
+            if (hidden)
+                return;
+            seen.push_back({ p, row->name });
             if (out != nullptr)
                 dn2cpp_gc_store_ref(&out[n],
                     reinterpret_cast<Dn2CppObject*>(dn2cpp_make_propref(p, type)));
