@@ -10141,22 +10141,18 @@ Dn2CppObject* dn2cpp_gchandle_internal_compare_exchange(intptr_t handle, Dn2CppO
 
 // System.Runtime.CompilerServices.DependentHandle — the ephemeron primitive
 // behind ConditionalWeakTable (real .NET: a handle-table InternalCall surface).
-// A cell pairs a weak target with a strong dependent:
-//   - target: a low-level weak handle (dn2cpp_gchandle_internal_*, short link) —
-//     reads yield null once the target was collected or set to null;
-//   - dependent: an ordinary scanned pointer in the cell, so it stays strongly
-//     reachable for the cell's lifetime. Reads hand it out only while the
-//     target is still alive, matching the ephemeron read contract.
-// Approximation bound (vs a real ephemeron): the dependent's liveness is not
-// CONDITIONED on the target's — a dependent that itself references its target
-// keeps the pair alive (a leak real .NET avoids). A ConditionalWeakTable whose
-// values are null or independent of their keys — ArrayPool<T>.Shared's
-// TLS-bucket registry, the only framework driver in the tree — is exact.
+// A cell pairs a weak target with a dependent that lives only while the target does,
+// even when the dependent refers to its target. Reads yield null for both once the
+// target was collected or set to null; like a long weak reference, the target stays
+// readable while a finalizer can still reach it.
+// This needs the collector's help (GC_set_ephemeron_proc), which only
+// third_party/bdwgc-upstream provides. On the other backend the cell keeps the
+// dependent alive until the handle is freed: a dependent that refers to its
+// target then keeps both, a leak real .NET avoids.
 // The cell is ordinary GC memory: the Dn2CppDependentHandle value embedded in
-// CWT's Entry structs (scanned) is what keeps it alive; free retires the weak
-// handle and drops the dependent, and the empty cell itself is reclaimed by
-// the collector once no handle copy survives.
-struct Dn2CppDependentCell { intptr_t targetWeak; Dn2CppObject* dependent; };
+// CWT's Entry structs (scanned) is what keeps it alive, and the collector reclaims
+// it once no handle copy survives.
+struct Dn2CppDependentCell;
 struct Dn2CppDependentHandle
 {
     Dn2CppDependentCell* cell; // null = default(DependentHandle) / Dispose'd

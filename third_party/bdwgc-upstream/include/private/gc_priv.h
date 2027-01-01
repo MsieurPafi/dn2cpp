@@ -365,6 +365,9 @@ EXTERN_C_BEGIN
                         /* finalizers to be run, and we haven't called  */
                         /* this procedure yet this GC cycle.            */
 
+  GC_INNER void GC_process_ephemerons(int is_final);
+                        /* Call the GC_set_ephemeron_proc client.       */
+                        /* Invoked with lock.                           */
   GC_INNER void GC_finalize(void);
                         /* Perform all indicated finalization actions   */
                         /* on unmarked objects.                         */

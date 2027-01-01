@@ -36,6 +36,11 @@ suspected.
   its new block headers is refused. Upstream drops it while still marked free,
   and the next merge with a neighbor corrupts the free lists.
 
+- `alloc.c`, `finalize.c`, `include/gc_mark.h` and `include/private/gc_priv.h`
+  add `GC_set_ephemeron_proc`, through which the runtime marks the value of a
+  ConditionalWeakTable pair only while its key is reachable. Upstream's hidden
+  links can clear a key but not make a value depend on it.
+
 - `alloc.c`, `mark.c`, `misc.c`, `os_dep.c` and `include/private/gc_priv.h`
   also carry Radical's changes (see `LICENSE.radical` at the repository root).
 

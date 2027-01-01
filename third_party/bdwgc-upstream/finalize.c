@@ -966,6 +966,32 @@ GC_INLINE void GC_make_disappearing_links_disappear(
     GC_dirty(dl_hashtbl -> head); /* entire object */
 }
 
+STATIC GC_ephemeron_proc GC_on_ephemerons = 0;
+
+GC_API void GC_CALL GC_set_ephemeron_proc(GC_ephemeron_proc fn)
+{
+    DCL_LOCK_STATE;
+
+    LOCK();
+    GC_on_ephemerons = fn;
+    UNLOCK();
+}
+
+GC_API void GC_CALL GC_mark_from_ephemeron(void *obj)
+{
+    GC_ASSERT(GC_base(obj) == obj);
+    if (GC_is_marked(obj)) return;
+    GC_MARK_FO((ptr_t)obj, GC_normal_finalize_mark_proc);
+    GC_set_mark_bit(obj);
+}
+
+GC_INNER void GC_process_ephemerons(int is_final)
+{
+    GC_ASSERT(I_HOLD_LOCK());
+    if (GC_on_ephemerons != 0)
+      (*GC_on_ephemerons)(is_final);
+}
+
 /* Called with held lock (but the world is running).                    */
 /* Cause disappearing links to disappear and unreachable objects to be  */
 /* enqueued for finalization.                                           */
@@ -1114,6 +1140,8 @@ GC_INNER void GC_finalize(void)
   }
   if (needs_barrier)
     GC_dirty(GC_fnlz_roots.fo_head); /* entire object */
+
+  GC_process_ephemerons(1);
 
   /* Remove dangling disappearing links. */
   GC_make_disappearing_links_disappear(&GC_dl_hashtbl, TRUE);

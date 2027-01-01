@@ -126,6 +126,10 @@ static bool dn2cpp_vita_segment_of(const void* p, uintptr_t* lo, uintptr_t* hi)
 #include <gc_inline.h> // GC_I_PTRFREE
 #include <gc_mark.h>
 
+#ifdef GC_HAVE_EPHEMERON_PROC
+static void GC_CALLBACK dn2cpp_mark_ephemerons(int final); // DependentHandle, below
+#endif
+
 // ── GC pause-time accounting (optional detail report: DN2CPP_GC_STATS) ─────
 // The cumulative duration backs GC.GetTotalPauseDuration. Detailed statistics
 // serve gates/measure-gcpause.sh without adding work to allocation paths. The
@@ -766,6 +770,9 @@ void dn2cpp_runtime_init(Dn2CppCpuFeaturesInit initCpuFeatures)
 #endif
     g_pause_details_enabled = dn2cpp_pal_getenv("DN2CPP_GC_STATS") != nullptr;
     GC_set_on_collection_event(dn2cpp_gc_event);
+#ifdef GC_HAVE_EPHEMERON_PROC
+    GC_set_ephemeron_proc(dn2cpp_mark_ephemerons);
+#endif
     if (g_pause_details_enabled)
     {
         // Print the active mode immediately (not via atexit), so it is observable
@@ -3180,11 +3187,171 @@ Dn2CppObject* dn2cpp_gchandle_internal_compare_exchange(intptr_t handle, Dn2CppO
     return prev;
 }
 
-// DependentHandle (see the Dn2CppDependentCell header note): the target rides
-// the low-level weak table above, the dependent is an ordinary scanned pointer
-// in the cell. The cell is ordinary GC memory — the handle value embedded in
-// ConditionalWeakTable's Entry structs keeps it alive, and a Dispose'd cell is
-// reclaimed organically once no handle copy survives.
+// DependentHandle (see the Dn2CppDependentCell header note). The cell is ordinary GC
+// memory: the handle value embedded in ConditionalWeakTable's Entry structs keeps it
+// alive, and it is reclaimed once no handle copy survives.
+#if defined(DN2CPP_USE_BOEHM_GC) && defined(GC_HAVE_EPHEMERON_PROC)
+// The pair a cell stands for, out of the collector's sight: addresses are hidden, 0 is
+// none, and every access holds the allocator lock. Pairs are recycled and never freed,
+// because the collector drops them where it must not enter malloc.
+struct Dn2CppEphemeron
+{
+    GC_word cell;
+    GC_word target;
+    GC_word dependent;
+    bool targetOnHeap;    // an object outside the collector's heap is never garbage
+    bool dependentOnHeap;
+    Dn2CppEphemeron* next;
+};
+struct Dn2CppDependentCell { Dn2CppEphemeron* pair; };
+static Dn2CppEphemeron* g_ephemerons = nullptr;
+static Dn2CppEphemeron* g_ephemerons_free = nullptr;
+
+static bool dn2cpp_ephemeron_live(GC_word hidden, bool onHeap)
+{
+    return hidden != 0 && (!onHeap || GC_is_marked(GC_REVEAL_POINTER(hidden)) != 0);
+}
+
+// A dependent can hold the target of another pair, so marking repeats until it adds nothing.
+static void GC_CALLBACK dn2cpp_mark_ephemerons(int final)
+{
+    for (bool again = true; again;)
+    {
+        again = false;
+        for (Dn2CppEphemeron* e = g_ephemerons; e != nullptr; e = e->next)
+            if (e->dependent != 0 && !dn2cpp_ephemeron_live(e->dependent, e->dependentOnHeap)
+                && dn2cpp_ephemeron_live(e->cell, true) && dn2cpp_ephemeron_live(e->target, e->targetOnHeap))
+            {
+                GC_mark_from_ephemeron(GC_REVEAL_POINTER(e->dependent));
+                again = true;
+            }
+    }
+    if (!final)
+        return;
+    for (Dn2CppEphemeron** link = &g_ephemerons; *link != nullptr;)
+    {
+        Dn2CppEphemeron* e = *link;
+        if (!dn2cpp_ephemeron_live(e->target, e->targetOnHeap))
+            e->target = e->dependent = 0;
+        if (dn2cpp_ephemeron_live(e->cell, true))
+        {
+            link = &e->next;
+            continue;
+        }
+        *link = e->next;
+        e->next = g_ephemerons_free;
+        g_ephemerons_free = e;
+    }
+}
+
+struct Dn2CppEphemeronAccess
+{
+    Dn2CppDependentCell* cell;
+    Dn2CppObject* target;
+    Dn2CppObject* dependent;
+    Dn2CppEphemeron* spare;
+};
+
+static void dn2cpp_ephemeron_store(Dn2CppEphemeron* e, Dn2CppObject* dependent)
+{
+    e->dependent = dependent != nullptr && e->target != 0 ? GC_HIDE_POINTER(dependent) : 0;
+    e->dependentOnHeap = dependent != nullptr && GC_base(dependent) != nullptr;
+}
+
+static void* dn2cpp_ephemeron_add_locked(void* p)
+{
+    auto* a = static_cast<Dn2CppEphemeronAccess*>(p);
+    Dn2CppEphemeron* e = g_ephemerons_free;
+    if (e != nullptr)
+        g_ephemerons_free = e->next;
+    else
+    {
+        e = a->spare;
+        a->spare = nullptr;
+    }
+    if (e == nullptr)
+        return nullptr;
+    e->cell = GC_HIDE_POINTER(a->cell);
+    e->target = a->target != nullptr ? GC_HIDE_POINTER(a->target) : 0;
+    e->targetOnHeap = a->target != nullptr && GC_base(a->target) != nullptr;
+    dn2cpp_ephemeron_store(e, a->dependent);
+    e->next = g_ephemerons;
+    g_ephemerons = e;
+    a->cell->pair = e;
+    return e;
+}
+
+static void* dn2cpp_ephemeron_read_locked(void* p)
+{
+    auto* a = static_cast<Dn2CppEphemeronAccess*>(p);
+    const Dn2CppEphemeron* e = a->cell->pair;
+    if (e->target != 0)
+        a->target = static_cast<Dn2CppObject*>(GC_REVEAL_POINTER(e->target));
+    if (e->dependent != 0)
+        a->dependent = static_cast<Dn2CppObject*>(GC_REVEAL_POINTER(e->dependent));
+    return nullptr;
+}
+
+static void* dn2cpp_ephemeron_clear_locked(void* p)
+{
+    Dn2CppEphemeron* e = static_cast<Dn2CppEphemeronAccess*>(p)->cell->pair;
+    e->target = e->dependent = 0;
+    return nullptr;
+}
+
+static void* dn2cpp_ephemeron_set_dependent_locked(void* p)
+{
+    auto* a = static_cast<Dn2CppEphemeronAccess*>(p);
+    dn2cpp_ephemeron_store(a->cell->pair, a->dependent);
+    return nullptr;
+}
+
+Dn2CppDependentHandle dn2cpp_dependenthandle_alloc(Dn2CppObject* target, Dn2CppObject* dependent)
+{
+    auto* cell = static_cast<Dn2CppDependentCell*>(dn2cpp_alloc(sizeof(Dn2CppDependentCell)));
+    Dn2CppEphemeronAccess a{cell, target, dependent, nullptr};
+    if (GC_call_with_alloc_lock(dn2cpp_ephemeron_add_locked, &a) == nullptr)
+    {
+        a.spare = new Dn2CppEphemeron();
+        GC_call_with_alloc_lock(dn2cpp_ephemeron_add_locked, &a);
+        delete a.spare; // another thread's pair came free meanwhile
+    }
+    return Dn2CppDependentHandle{cell};
+}
+
+// The target and the dependent of a handle, null once the target is gone.
+static Dn2CppEphemeronAccess dn2cpp_ephemeron_read(Dn2CppDependentHandle h)
+{
+    Dn2CppEphemeronAccess a{h.cell, nullptr, nullptr, nullptr};
+    if (h.cell != nullptr)
+        GC_call_with_alloc_lock(dn2cpp_ephemeron_read_locked, &a);
+    return a;
+}
+
+void dn2cpp_dependenthandle_set_target_null(Dn2CppDependentHandle h)
+{
+    Dn2CppEphemeronAccess a{h.cell, nullptr, nullptr, nullptr};
+    if (h.cell != nullptr)
+        GC_call_with_alloc_lock(dn2cpp_ephemeron_clear_locked, &a);
+}
+
+void dn2cpp_dependenthandle_set_dependent(Dn2CppDependentHandle h, Dn2CppObject* dependent)
+{
+    Dn2CppEphemeronAccess a{h.cell, nullptr, dependent, nullptr};
+    if (h.cell != nullptr)
+        GC_call_with_alloc_lock(dn2cpp_ephemeron_set_dependent_locked, &a);
+}
+
+void dn2cpp_dependenthandle_free_value(Dn2CppDependentHandle h)
+{
+    dn2cpp_dependenthandle_set_target_null(h); // the pair goes with its cell
+}
+#else
+// Without a collector that knows pairs, the target rides the low-level weak table above
+// and the dependent is an ordinary scanned pointer, held as long as the cell.
+struct Dn2CppDependentCell { intptr_t targetWeak; Dn2CppObject* dependent; };
+struct Dn2CppEphemeronAccess { Dn2CppObject* target; Dn2CppObject* dependent; };
+
 Dn2CppDependentHandle dn2cpp_dependenthandle_alloc(Dn2CppObject* target, Dn2CppObject* dependent)
 {
     auto* cell = static_cast<Dn2CppDependentCell*>(dn2cpp_alloc(sizeof(Dn2CppDependentCell)));
@@ -3193,36 +3360,16 @@ Dn2CppDependentHandle dn2cpp_dependenthandle_alloc(Dn2CppObject* target, Dn2CppO
     return Dn2CppDependentHandle{cell};
 }
 
-int32_t dn2cpp_dependenthandle_is_allocated(Dn2CppDependentHandle h)
+static Dn2CppEphemeronAccess dn2cpp_ephemeron_read(Dn2CppDependentHandle h)
 {
-    return h.cell != nullptr ? 1 : 0;
-}
-
-Dn2CppDependentHandle dn2cpp_dependenthandle_require(Dn2CppDependentHandle h)
-{
-    if (h.cell == nullptr)
-        dn2cpp_throw_invalid_operation();
-    return h;
-}
-
-Dn2CppObject* dn2cpp_dependenthandle_target(Dn2CppDependentHandle h)
-{
-    return h.cell == nullptr ? nullptr : dn2cpp_gchandle_internal_get(h.cell->targetWeak);
-}
-
-Dn2CppObject* dn2cpp_dependenthandle_target_and_dependent(Dn2CppDependentHandle h, Dn2CppObject** dependent)
-{
-    // The ephemeron read contract: the dependent is handed out only while the
-    // target is still alive (a collected/nulled target yields (null, null)).
-    Dn2CppObject* target = dn2cpp_dependenthandle_target(h);
-    Dn2CppObject* dep = target != nullptr ? h.cell->dependent : nullptr;
-    dn2cpp_gc_write_barrier_if_heap(dependent);
-    dn2cpp_store_release(dependent, dep);
-    return target;
+    Dn2CppObject* target = h.cell == nullptr ? nullptr : dn2cpp_gchandle_internal_get(h.cell->targetWeak);
+    return {target, target != nullptr ? h.cell->dependent : nullptr};
 }
 
 void dn2cpp_dependenthandle_set_target_null(Dn2CppDependentHandle h)
 {
+    // The dependent stays: ConditionalWeakTable reads a pair without a lock, and one that
+    // has just seen the target must still find its dependent.
     if (h.cell != nullptr)
         dn2cpp_gchandle_internal_set(h.cell->targetWeak, nullptr);
 }
@@ -3240,6 +3387,34 @@ void dn2cpp_dependenthandle_free_value(Dn2CppDependentHandle h)
     dn2cpp_gchandle_internal_free(h.cell->targetWeak);
     h.cell->targetWeak = 0;
     dn2cpp_gc_store_ref(&h.cell->dependent, static_cast<Dn2CppObject*>(nullptr));
+}
+#endif
+
+int32_t dn2cpp_dependenthandle_is_allocated(Dn2CppDependentHandle h)
+{
+    return h.cell != nullptr ? 1 : 0;
+}
+
+Dn2CppDependentHandle dn2cpp_dependenthandle_require(Dn2CppDependentHandle h)
+{
+    if (h.cell == nullptr)
+        dn2cpp_throw_invalid_operation();
+    return h;
+}
+
+Dn2CppObject* dn2cpp_dependenthandle_target(Dn2CppDependentHandle h)
+{
+    return dn2cpp_ephemeron_read(h).target;
+}
+
+Dn2CppObject* dn2cpp_dependenthandle_target_and_dependent(Dn2CppDependentHandle h, Dn2CppObject** dependent)
+{
+    // The ephemeron read contract: the dependent is handed out only while the
+    // target is still alive (a collected/nulled target yields (null, null)).
+    Dn2CppEphemeronAccess pair = dn2cpp_ephemeron_read(h);
+    dn2cpp_gc_write_barrier_if_heap(dependent);
+    dn2cpp_store_release(dependent, pair.dependent);
+    return pair.target;
 }
 
 void dn2cpp_dependenthandle_free(Dn2CppDependentHandle* h)

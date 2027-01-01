@@ -321,6 +321,21 @@ GC_API void GC_CALL GC_enumerate_reachable_objects_inner(
                                 GC_reachable_object_proc,
                                 void * /* client_data */) GC_ATTR_NONNULL(1);
 
+/* dn2cpp: weak tables whose values live only as long as their keys.    */
+/* The client keeps its pairs hidden from the collector and marks the   */
+/* value of each pair whose key is marked, until no value is left to    */
+/* mark.  The procedure is called, with the allocation lock held, once  */
+/* with the world stopped after marking from the roots (is_final is 0), */
+/* and once after marking from finalizable objects, when a key that is  */
+/* still not marked is garbage (is_final is 1).  It must neither        */
+/* allocate nor take a lock.                                            */
+#define GC_HAVE_EPHEMERON_PROC 1
+typedef void (GC_CALLBACK * GC_ephemeron_proc)(int /* is_final */);
+GC_API void GC_CALL GC_set_ephemeron_proc(GC_ephemeron_proc);
+/* Mark the object, given by its base, and all it reaches.  Only for    */
+/* use by the above procedure.                                          */
+GC_API void GC_CALL GC_mark_from_ephemeron(void *) GC_ATTR_NONNULL(1);
+
 GC_API int GC_CALL GC_is_tmp_root(void *);
 
 GC_API void GC_CALL GC_print_trace(GC_word /* gc_no */);

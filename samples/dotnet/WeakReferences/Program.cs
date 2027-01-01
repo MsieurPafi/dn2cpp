@@ -38,6 +38,9 @@ namespace WeakReferences
             WeakHandleStoreSubset.Program.__GateEntry();
             Console.WriteLine($"static root after collection: {StaticRootSubset.Probe.SurvivesCollection()}");
             ConditionalWeakTableSubset.Program.DependentHandleReads();
+            // Only the collector of the gc-upstream gate frees such pairs.
+            if (Environment.GetEnvironmentVariable("DN2CPP_SELF_REFERRING_WEAK") == "1")
+                ConditionalWeakTableSubset.Program.SelfReferringValues();
         }
     }
 }

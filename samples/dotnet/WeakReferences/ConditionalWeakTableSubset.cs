@@ -98,6 +98,40 @@ namespace ConditionalWeakTableSubset
             GC.KeepAlive(key);
         }
 
+        // A value that refers to its key must not keep the pair alive.
+        internal static void SelfReferringValues()
+        {
+            var table = new ConditionalWeakTable<object, object[]>();
+            WeakReference[] values = AddSelfReferring(table);
+            for (int i = 0; i < 3; i++)
+            {
+                Churn();
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+            }
+            int alive = 0;
+            foreach (WeakReference value in values)
+                if (value.IsAlive)
+                    alive++;
+            // A conservative stack scan can hold a few of them.
+            Console.WriteLine("self-referring values reclaimed: " + (alive < values.Length / 10));
+            GC.KeepAlive(table);
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static WeakReference[] AddSelfReferring(ConditionalWeakTable<object, object[]> table)
+        {
+            var values = new WeakReference[1_000];
+            for (int i = 0; i < values.Length; i++)
+            {
+                var key = new object();
+                var value = new object[] { key };
+                table.Add(key, value);
+                values[i] = new WeakReference(value);
+            }
+            return values;
+        }
+
         private static DependentHandle Bind(object key, object value) => new DependentHandle(key, value);
 
         private static string Refuses(DependentHandle handle, bool dependent)

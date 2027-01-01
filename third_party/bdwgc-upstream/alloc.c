@@ -910,6 +910,9 @@ STATIC GC_bool GC_stopped_mark(GC_stop_func stop_func)
           /* TODO: Notify GC_EVENT_MARK_ABANDON */
           return FALSE;
         }
+#       ifndef GC_NO_FINALIZATION
+          GC_process_ephemerons(0);
+#       endif
 
     GC_gc_no++;
 #   ifdef USE_MUNMAP

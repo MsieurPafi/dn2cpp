@@ -8,9 +8,12 @@
 # was actually linked and not the default Unity fork; the emitted barrier
 # calls are backend-independent and already asserted by
 # gates/build-and-run-weak-references.sh, so this gate does not repeat them.
+# DN2CPP_SELF_REFERRING_WEAK adds the ConditionalWeakTable values that refer to
+# their own key, which only this tree's GC_set_ephemeron_proc lets go.
 source "$(dirname "$0")/_common.sh"
 
 export DN2CPP_GC_BACKEND=upstream
+export DN2CPP_SELF_REFERRING_WEAK=1
 
 project=WeakReferences
 out="$(_corelib_gate_out "$project")-gcupstream"
@@ -18,7 +21,7 @@ out="$(_corelib_gate_out "$project")-gcupstream"
 _corelib_gate_core "$project" "$out"
 
 ctx="gc_upstream|$_CG_CORELIB|backend:$DN2CPP_GC_BACKEND"
-ctx="$ctx|runs:DN2CPP_GC_INCREMENTAL=0+1|DN2CPP_GC_STATS=1"
+ctx="$ctx|runs:DN2CPP_GC_INCREMENTAL=0+1|DN2CPP_GC_STATS=1|DN2CPP_SELF_REFERRING_WEAK=1"
 ctx="$ctx|assert:gc-version-8.2.8+mode+diff+exit+bounce-off-stw+bounce-on-incremental"
 ctx="$ctx$(_gate_ctx_extras)"
 if _corelib_gate_check "$out" "$ctx"; then
@@ -70,6 +73,8 @@ if [ "$assertions_failed" -ne 0 ]; then
     gate_run_diag_once
     exit 1
 fi
+
+gate_output witness "$stw" --policy crlf 'self-referring values reclaimed: True' || exit 1
 
 # The version line is the ONLY direct evidence the upstream tree, not the
 # default Unity fork (which prints 7.7.0), was actually linked into this
