@@ -1652,6 +1652,13 @@ struct _GC_arrays {
 # define GC_heap_sects GC_arrays._heap_sects
   struct HeapSect *_heap_sects;         /* Heap segments potentially    */
                                         /* client objects.              */
+# ifdef GC_LARGE_REGIONS
+#   define MAX_LARGE_REGIONS 128
+#   define GC_large_regions GC_arrays._large_regions
+    struct { word start, end; } _large_regions[MAX_LARGE_REGIONS];
+                        /* Here because GC_arrays is not a root: start  */
+                        /* would keep the first object of each section. */
+# endif
 # if defined(USE_PROC_FOR_LIBRARIES)
 #   define GC_our_memory GC_arrays._our_memory
     struct HeapSect _our_memory[MAX_HEAP_SECTS];

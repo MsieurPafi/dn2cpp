@@ -370,8 +370,6 @@ STATIC struct hblk * GC_free_block_ending_at(struct hblk *h)
 /* Smaller requests keep out of them until the heap can't grow: on a       */
 /* fixed-memory target one small object left in a freed multi-megabyte     */
 /* block makes that block useless for the next large object.               */
-# define MAX_LARGE_REGIONS 128
-  STATIC struct { word start, end; } GC_large_regions[MAX_LARGE_REGIONS];
   STATIC unsigned GC_n_large_regions = 0;
   GC_INNER GC_bool GC_heap_is_capped = FALSE;
 
