@@ -11074,7 +11074,9 @@ Dn2CppPropRef* dn2cpp_type_get_property(Dn2CppType* t, Dn2CppString* name, int32
 
 Dn2CppType* dn2cpp_propref_property_type(Dn2CppPropRef* p)
 {
-    return dn2cpp_get_type_from_handle(dn2cpp_property_signature_type(dn2cpp_propref_require(p), p->reflectedType));
+    // Checked first: the compiler may read an argument's p-> before a sibling argument.
+    const auto property = dn2cpp_propref_require(p);
+    return dn2cpp_get_type_from_handle(dn2cpp_property_signature_type(property, p->reflectedType));
 }
 
 static Dn2CppMetadataHandle<Dn2CppMethodInfo> dn2cpp_propref_visible_accessor(
