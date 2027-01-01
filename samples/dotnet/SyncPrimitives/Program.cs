@@ -471,6 +471,7 @@ static class Program
         ReadPhaseWhileCallbackWaits();
         ReadPostPhaseExceptions();
         UntimedAsyncWaiters();
+        AbandonedLocks();
     }
 
     static void ReadPhaseWhileCallbackWaits()
@@ -588,5 +589,34 @@ static class Program
         pending.Release();
         t_releasing = false;
         Console.WriteLine($"cancelable waiter resumes inside Release: {observer.Wait(TimeSpan.FromSeconds(20))}:{ranInside}");
+    }
+
+    // An object allocated where a dead one was does not inherit the lock it never released.
+    static void AbandonedLocks()
+    {
+        const int count = 20000;
+        EnterAndDrop(count);
+        GC.Collect();
+        int refused = 0;
+        var fresh = new object[count];
+        for (int i = 0; i < count; i++)
+            fresh[i] = new object();
+        var other = new Thread(() =>
+        {
+            foreach (object o in fresh)
+                if (Monitor.TryEnter(o))
+                    Monitor.Exit(o);
+                else
+                    refused++;
+        });
+        other.Start();
+        other.Join();
+        Console.WriteLine($"abandoned locks inherited: {refused}");
+    }
+
+    static void EnterAndDrop(int count)
+    {
+        for (int i = 0; i < count; i++)
+            Monitor.Enter(new object());
     }
 }

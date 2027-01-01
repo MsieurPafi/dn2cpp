@@ -9,6 +9,11 @@
 #include "dn2cpp_wait_condition.h"
 #include "platform/dn2cpp_pal.h" // dn2cpp_pal_membarrier_processwide
 
+#ifdef DN2CPP_USE_BOEHM_GC
+#include <gc.h>
+#endif
+
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -16,6 +21,7 @@
 #include <cstring>
 #include <mutex>
 #include <unordered_map>
+#include <vector>
 
 // ── Portable atomic primitives ───────────────────────────────────────────────
 // GCC/Clang route straight to the __atomic_* builtins (unchanged from before —
@@ -310,9 +316,8 @@ int64_t dn2cpp_interlocked_and_i8(int64_t* loc, int64_t value)
 
 // ---- Monitor / lock / System.Threading.Lock ----
 // A per-object monitor keyed by object identity. The GC is non-moving, so object
-// pointers are stable map keys. Entries live for the object's lifetime (a small,
-// bounded leak — acceptable, mirrors how a real CLR's sync-block table retains
-// inflated locks).
+// pointers are stable map keys. A monitor serves its object until the collector has
+// reclaimed it, then another one; the Dn2CppMonitor itself is never freed.
 //
 // The lock is a hand-rolled recursive mutex built on an atomic owner, a plain
 // std::mutex and condition variables, rather than std::recursive_mutex. We need this
@@ -334,8 +339,11 @@ struct Dn2CppMonitorWaiter
 
 struct Dn2CppMonitor
 {
-    const void* object;                // its key in `table`
-    const void* table;
+    // Its object's hidden address. The collector clears it once that object is gone, after
+    // its finalizer, so a caller that holds an object and finds its address here has the
+    // object's own monitor, even through a pointer it remembered from an earlier object.
+    std::atomic<uintptr_t> link{0};
+    const void* const table;           // where it stays, whichever object it serves
     std::atomic<uintptr_t> owner{0};   // the owner's dn2cpp_monitor_self(), 0 while free
     std::atomic<uint32_t> entering{0}; // threads in dn2cpp_monitor_wait_free
     uint32_t count = 0;                // recursion depth, the owner's alone
@@ -344,7 +352,7 @@ struct Dn2CppMonitor
     Dn2CppMonitorWaiter* wait_head = nullptr;
     Dn2CppMonitorWaiter* wait_tail = nullptr;
 
-    Dn2CppMonitor(const void* o, const void* t) : object(o), table(t) { }
+    explicit Dn2CppMonitor(const void* t) : table(t) { }
 };
 
 static void dn2cpp_monitor_enqueue_waiter(Dn2CppMonitor* mon, Dn2CppMonitorWaiter* waiter)
@@ -385,16 +393,12 @@ static void dn2cpp_monitor_release_waiter(Dn2CppMonitor* mon, Dn2CppMonitorWaite
 // stripe by pointer hash, so operations on distinct objects mostly touch
 // distinct stripes and only same-stripe operations contend. Semantics are
 // unchanged: an object's monitor still lives in exactly one shard (the stripe
-// choice is a pure function of the pointer), entries are still created once
-// and never removed, so a Dn2CppMonitor* handed out is stable for the
-// object's lifetime — Wait/Pulse/recursion state all live on the monitor
-// itself, which this table only finds, never touches. The GC is non-moving
-// and the keyed object is live while anyone holds its lock, so keys are
-// stable here for the same reason they were in the single-map version (the
-// small monitor leak for dead objects is unchanged, and the maps' internal
-// buffers hold raw keys the collector never scans — the values are plain
-// `new`, invisible to the GC either way). The stripe count is a power of two;
-// >>4 drops the allocation-alignment zero bits so consecutive heap objects
+// choice is a pure function of the pointer), and it stays there while the object
+// lives — Wait/Pulse/recursion state all live on the monitor itself, which this
+// table only finds, never touches. The maps' internal buffers hold raw keys the
+// collector never scans and the monitors are plain `new`, so neither keeps an
+// object alive. The stripe count is a power of two; >>4 drops the
+// allocation-alignment zero bits so consecutive heap objects
 // spread across stripes. Single-threaded wasm compiles this unchanged
 // (std::mutex is available there; it just never contends).
 namespace
@@ -406,6 +410,8 @@ struct Dn2CppMonitorTable
     {
         Dn2CppMutex mtx;
         std::unordered_map<void*, Dn2CppMonitor*> map;
+        std::vector<Dn2CppMonitor*> free;
+        size_t sweepAt = 8;            // map size at which dead objects are looked for
     };
     Stripe stripes[kStripes];
 
@@ -421,8 +427,8 @@ static Dn2CppMonitorTable& g_monitor_table = dn2cpp_never_destroyed<Dn2CppMonito
 struct Dn2CppLockTable : Dn2CppMonitorTable { };
 static Dn2CppMonitorTable& g_lock_table = dn2cpp_never_destroyed<Dn2CppLockTable>();
 
-// The monitors the calling thread used last. One never leaves its table, so a remembered
-// one stays right. Their objects are not listed here: where the collector scans
+// The monitors the calling thread used last. One is never freed, and its link tells
+// whether it still serves the object at hand. Their objects are not listed here: where the collector scans
 // thread-local storage, that would keep them alive. No destructor: foreign threads outlive
 // an unloaded library.
 static thread_local Dn2CppMonitor* t_recent_monitors[8];
@@ -434,21 +440,94 @@ static uintptr_t dn2cpp_monitor_self()
     return reinterpret_cast<uintptr_t>(t_recent_monitors);
 }
 
+static uintptr_t dn2cpp_monitor_link(const void* o)
+{
+#ifdef DN2CPP_USE_BOEHM_GC
+    return static_cast<uintptr_t>(GC_HIDE_POINTER(o));
+#else
+    return ~reinterpret_cast<uintptr_t>(o);
+#endif
+}
+
+// The collector knows an object only by the pointers it finds. An operation that uses a
+// monitor keeps its object in sight to the end, or the monitor could start to serve
+// another one underneath it.
+struct Dn2CppMonitorKeep
+{
+    const void* o;
+    ~Dn2CppMonitorKeep()
+    {
+#ifdef DN2CPP_USE_BOEHM_GC
+        GC_reachable_here(o);
+#endif
+    }
+};
+
+// Gives `mon`, which serves no live object, to `o`. Called with its stripe locked.
+static void dn2cpp_monitor_assign(Dn2CppMonitor* mon, void* o)
+{
+    mon->owner.store(0, std::memory_order_relaxed); // a lock its last object never released
+    mon->count = 0;
+    mon->link.store(dn2cpp_monitor_link(o), std::memory_order_release);
+#ifdef DN2CPP_USE_BOEHM_GC
+    static_assert(sizeof(mon->link) == sizeof(void*), "the collector clears the link as a pointer");
+    // Each collection visits every link, so its pause grows with the locked objects alive.
+    // An object outside the collector's heap lives as long as the process. Left
+    // unregistered for want of memory, the monitor only stays assigned.
+    if (GC_base(o) != nullptr)
+        GC_register_long_link(reinterpret_cast<void**>(&mon->link), o);
+#endif
+}
+
 DN2CPP_NOINLINE static Dn2CppMonitor* dn2cpp_monitor_lookup(void* o, Dn2CppMonitorTable& table, bool create)
 {
     Dn2CppMonitorTable::Stripe& s = table.StripeFor(o);
     std::lock_guard<Dn2CppMutex> lk(s.mtx);
     auto it = s.map.find(o);
     if (it != s.map.end())
+    {
+        if (it->second->link.load(std::memory_order_acquire) == dn2cpp_monitor_link(o))
+            return it->second;
+        if (!create)
+            return nullptr;
+        // `o` was allocated where a dead object had been.
+        dn2cpp_monitor_assign(it->second, o);
         return it->second;
-    return create ? s.map[o] = new Dn2CppMonitor(o, &table) : nullptr;
+    }
+    if (!create)
+        return nullptr;
+    if (s.map.size() >= s.sweepAt)
+    {
+        for (it = s.map.begin(); it != s.map.end();)
+            if (it->second->link.load(std::memory_order_acquire) == 0)
+            {
+                s.free.push_back(it->second);
+                it = s.map.erase(it);
+            }
+            else
+                ++it;
+        // Twice what is alive, so the walks cost a constant share of the creations.
+        s.sweepAt = std::max<size_t>(8, s.map.size() * 2);
+    }
+    Dn2CppMonitor* mon;
+    if (s.free.empty())
+        mon = new Dn2CppMonitor(&table);
+    else
+    {
+        mon = s.free.back();
+        s.free.pop_back();
+    }
+    s.map[o] = mon;
+    dn2cpp_monitor_assign(mon, o);
+    return mon;
 }
 
 // The object's monitor. Without `create`, null when nothing ever entered it.
 static Dn2CppMonitor* dn2cpp_monitor_for(void* o, Dn2CppMonitorTable& table, bool create)
 {
     Dn2CppMonitor*& recent = t_recent_monitors[(reinterpret_cast<uintptr_t>(o) >> 4) % 8];
-    if (recent == nullptr || recent->object != o || recent->table != &table)
+    if (recent == nullptr || recent->table != &table
+        || recent->link.load(std::memory_order_acquire) != dn2cpp_monitor_link(o))
         recent = dn2cpp_monitor_lookup(o, table, create);
     return recent;
 }
@@ -541,6 +620,7 @@ void dn2cpp_timeout_require_ms(int32_t ms)
 // single immediate attempt.
 static int32_t dn2cpp_monitor_acquire(Dn2CppObject* o, int32_t ms, Dn2CppMonitorTable& table = g_monitor_table)
 {
+    Dn2CppMonitorKeep keep{o};
     Dn2CppMonitor* mon = dn2cpp_monitor_for(o, table, true);
     uintptr_t self = dn2cpp_monitor_self(), none = 0;
     if (mon->owner.load(std::memory_order_relaxed) == self)
@@ -601,12 +681,14 @@ static void dn2cpp_monitor_release_owned(Dn2CppMonitor* mon)
 // An unowned Exit reports Lock's message; Wait and Pulse keep Monitor's own.
 void dn2cpp_monitor_exit(Dn2CppObject* o)
 {
+    Dn2CppMonitorKeep keep{o};
     dn2cpp_monitor_require_obj(o);
     dn2cpp_monitor_release_owned(dn2cpp_monitor_owned_or_throw(o, DN2CPP_SR_LOCK_EXIT));
 }
 
 void dn2cpp_monitor_guard_exit(Dn2CppObject* o) noexcept
 {
+    Dn2CppMonitorKeep keep{o};
     if (Dn2CppMonitor* mon = dn2cpp_monitor_owned(o))
         dn2cpp_monitor_release_owned(mon);
 }
@@ -614,11 +696,13 @@ void dn2cpp_monitor_guard_exit(Dn2CppObject* o) noexcept
 int32_t dn2cpp_monitor_is_entered(Dn2CppObject* o)
 {
     dn2cpp_monitor_require_obj(o);
+    Dn2CppMonitorKeep keep{o};
     return dn2cpp_monitor_owned(o) != nullptr;
 }
 
 void dn2cpp_lock_exit(Dn2CppObject* lock)
 {
+    Dn2CppMonitorKeep keep{lock};
     dn2cpp_null_check(lock);
     dn2cpp_monitor_release_owned(dn2cpp_monitor_owned_or_throw(lock, DN2CPP_SR_LOCK_EXIT, g_lock_table));
 }
@@ -635,6 +719,7 @@ void dn2cpp_lock_scope_dispose(Dn2CppLockScope* scope)
 int32_t dn2cpp_lock_is_held(Dn2CppObject* lock)
 {
     dn2cpp_null_check(lock);
+    Dn2CppMonitorKeep keep{lock};
     return dn2cpp_monitor_owned(lock, g_lock_table) != nullptr;
 }
 
@@ -668,6 +753,7 @@ int32_t dn2cpp_lock_try_enter_timeout(Dn2CppObject* lock, int32_t ms)
 
 static DN2CPP_FORCE_INLINE int32_t dn2cpp_monitor_wait_core(Dn2CppObject* o, int32_t ms)
 {
+    Dn2CppMonitorKeep keep{o};
     Dn2CppMonitor* mon = dn2cpp_monitor_owned_or_throw(o, DN2CPP_SR_SYNCHRONIZATION_LOCK);
     std::unique_lock<Dn2CppMutex> lk(mon->mtx);
     uint32_t saved = mon->count;
@@ -709,6 +795,7 @@ int32_t dn2cpp_monitor_wait_timeout(Dn2CppObject* o, int32_t ms)
 void dn2cpp_monitor_pulse(Dn2CppObject* o)
 {
     dn2cpp_monitor_require_obj(o);
+    Dn2CppMonitorKeep keep{o};
     Dn2CppMonitor* mon = dn2cpp_monitor_owned_or_throw(o, DN2CPP_SR_SYNCHRONIZATION_LOCK);
     std::lock_guard<Dn2CppMutex> lk(mon->mtx);
     if (mon->wait_head != nullptr)
@@ -719,6 +806,7 @@ void dn2cpp_monitor_pulse(Dn2CppObject* o)
 void dn2cpp_monitor_pulse_all(Dn2CppObject* o)
 {
     dn2cpp_monitor_require_obj(o);
+    Dn2CppMonitorKeep keep{o};
     Dn2CppMonitor* mon = dn2cpp_monitor_owned_or_throw(o, DN2CPP_SR_SYNCHRONIZATION_LOCK);
     std::lock_guard<Dn2CppMutex> lk(mon->mtx);
     while (mon->wait_head != nullptr)
